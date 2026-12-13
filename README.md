@@ -5,6 +5,7 @@
 ![SharePop asking to accept a transfer](docs/screenshot.png)
 
 - **Shows up in the Quick Share sheet** of any Android phone on the same Wi-Fi network. No app to install on the phone.
+- **Works when the phone drops Wi-Fi.** Some phones (OnePlus, for example) switch off Wi-Fi when Quick Share opens. SharePop is also visible over Bluetooth, so they still find it.
 - **Asks first.** A popup shows who is sending, what they are sending, and a PIN that matches the one on the phone. Nothing is saved until you click **Accept**.
 - **Files, links, text and Wi-Fi networks.** Files go to Downloads. Links and text are copied to your clipboard, with a button to open links. Shared Wi-Fi networks get a **Connect** button.
 - **Sends too.** Right-click files and choose **Send to phone**, pick the phone from the list, and it arrives in the phone's Quick Share like from any other device.
@@ -15,7 +16,7 @@
 ## Requirements
 
 - An Android phone with **Quick Share** (formerly Nearby Share). That is most Android phones from the last few years, including Samsung.
-- The phone and this computer on the **same Wi-Fi network**.
+- The phone and this computer on the **same Wi-Fi network**, or Bluetooth turned on (on both) for phones that switch off Wi-Fi for Quick Share.
 - `python3` with GTK 3 bindings and `python3-cryptography`, plus `avahi-daemon`, `avahi-utils` and `notify-send`. The installer adds them for you on apt, dnf and pacman systems. Most desktops already have them.
 - Tested on Linux Mint (Cinnamon, X11). It uses only GTK and standard desktop notifications, so other desktops and Wayland should work too.
 
@@ -63,6 +64,7 @@ SHAREPOP_DEBUG=1 sharepop     # run in this terminal and show what is happening
 sharepop --status             # is it running, what name, which folder
 sharepop --name "My Laptop"   # change the name phones see
 sharepop --folder ~/Phone     # save received files somewhere else
+sharepop --bluetooth off      # Wi-Fi only (Bluetooth is on by default)
 sharepop --quit               # stop; phones can no longer see this computer
 sharepop --version
 ```
@@ -107,6 +109,8 @@ SharePop speaks the Quick Share protocol over your local network. It announces i
 
 Everything is in one Python file, [`src/sharepop`](src/sharepop), including a tiny protobuf encoder, so the only library it needs is `cryptography`. The protocol was worked out by the [NearDrop](https://github.com/grishka/NearDrop) project for macOS; its [protocol notes](https://github.com/grishka/NearDrop/blob/master/PROTOCOL.md) are the best description available.
 
+Over Bluetooth, SharePop does what Google's [Nearby Connections](https://github.com/google/nearby) library does: a small Bluetooth LE advertisement says a Quick Share receiver is here, the phone reads the full details (name and Bluetooth address) from a GATT service, then connects over Bluetooth Classic (RFCOMM) and runs the same protocol as over Wi-Fi. It goes through BlueZ over D-Bus and doesn't need root. Your computer's Bluetooth name and visibility are left alone.
+
 Sending is the same protocol the other way round: SharePop finds receivers with `avahi-browse`, connects, and plays the phone's part of the handshake.
 
 To run the tests (a simulated phone sends files to a real SharePop server, and SharePop sends to itself):
@@ -117,7 +121,7 @@ python3 tests/test_protocol.py
 
 ### Limitations
 
-- Wi-Fi only. Quick Share's Bluetooth and Wi-Fi Direct modes are not supported, so both devices need to be on the same network.
+- Transfers over Bluetooth are slow (about 50 KB/s): fine for photos, too slow for long videos. Phones on the same Wi-Fi network as the computer always use Wi-Fi at full speed. Switching a Bluetooth transfer over to Wi-Fi Direct, as Quick Share does between phones, is being worked on.
 - Apps (APK sharing) are declined. Files, links, text and Wi-Fi networks work.
 - iPhones can't use Quick Share. For those, try [LocalSend](https://localsend.org).
 

@@ -94,7 +94,7 @@ class FakePhone:
     def handshake(self):
         info = sp.make_endpoint_info(self.name, device_type=1)
         self.send(sp.offline_frame(sp.CONNECTION_REQUEST, 2, pb(
-            (1, "ABCD"), (6, info), (5, [5]))))
+            (1, "ABCD"), (6, info), (5, getattr(self, "mediums", [5])))))
 
         key = ec.generate_private_key(ec.SECP256R1())
         n = key.public_key().public_numbers()
@@ -391,6 +391,127 @@ class SendTest(unittest.TestCase):
         b.handle_line('-;wlan0;IPv4;I0VGR0j8n14AAA;_FC9F5ED42C8A._tcp;local')
         b.handle_line('-;wlan0;IPv4;I0FCQ0T8n14AAA;_FC9F5ED42C8A._tcp;local')
         self.assertEqual(seen[-1], [])
+
+
+class LocalUpgrader:
+    """Pretends a Wi-Fi Direct group is up, on the loopback interface."""
+    def start(self):
+        return {"ssid": "DIRECT-xy-Test", "password": "secret12", "ip": "127.0.0.1",
+                "freq": 2437}
+
+
+class UpgradeTest(unittest.TestCase):
+    """A phone starts on one link (Bluetooth in real life), then moves to a faster one."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        while OPEN_PHONES:
+            OPEN_PHONES.pop().sock.close()
+
+    def bwu(self, event, body=b""):
+        return sp.offline_frame(sp.BANDWIDTH_UPGRADE, 5, pb((1, event)) + body)
+
+    def test_upgrade_then_transfer(self):
+        ui = HeadlessUI()
+        lsock = socket.socket()
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(1)
+        self.addCleanup(lsock.close)
+
+        def serve():
+            c, a = lsock.accept()
+            sp.Connection(c, a, ui, self.tmp, upgrader=LocalUpgrader()).start()
+        threading.Thread(target=serve, daemon=True).start()
+        phone = FakePhone(lsock.getsockname()[1])
+        phone.mediums = [8, 3]
+        phone.handshake()
+
+        old, new = phone.sock, None
+        got_last_write = got_safe = False
+        pending_sharing = []
+        while not got_safe:
+            v1 = phone.recv_secure()
+            t = v1.int(1)
+            if t == sp.BANDWIDTH_UPGRADE:
+                ev = v1.msg(5).int(1)
+                if ev == sp.UPGRADE_PATH_AVAILABLE:
+                    info = v1.msg(5).msg(2)
+                    self.assertEqual(info.int(1), sp.MEDIUM_WIFI_DIRECT)
+                    creds = info.msg(6)
+                    self.assertEqual(creds.str(1), "DIRECT-xy-Test")
+                    new = socket.create_connection((creds.str(5), creds.int(3)), timeout=10)
+                    intro = self.bwu(sp.CLIENT_INTRODUCTION, pb((3, pb((1, "ABCD")))))
+                    new.sendall(struct.pack(">I", len(intro)) + intro)
+                    ln = struct.unpack(">I", new.recv(4))[0]
+                    ack = Msg(new.recv(ln)).msg(2).msg(5)
+                    self.assertEqual(ack.int(1), sp.CLIENT_INTRODUCTION_ACK)
+                    phone.send_secure(self.bwu(sp.LAST_WRITE_TO_PRIOR_CHANNEL))
+                elif ev == sp.LAST_WRITE_TO_PRIOR_CHANNEL:
+                    got_last_write = True
+                    phone.send_secure(self.bwu(sp.SAFE_TO_CLOSE_PRIOR_CHANNEL))
+                elif ev == sp.SAFE_TO_CLOSE_PRIOR_CHANNEL:
+                    got_safe = True
+            elif t == sp.PAYLOAD_TRANSFER:
+                pending_sharing.append(v1)
+        self.assertTrue(got_last_write)
+        # Old link: plaintext disconnection from the server, then switch.
+        ln = struct.unpack(">I", phone._exact(4))[0]
+        bye = Msg(phone._exact(ln)).msg(2)
+        self.assertEqual(bye.int(1), sp.DISCONNECTION)
+        bye_back = sp.offline_frame(sp.DISCONNECTION, 7, b"")
+        old.sendall(struct.pack(">I", len(bye_back)) + bye_back)
+        phone.sock = new
+        OPEN_PHONES.append(type("S", (), {"sock": old})())
+
+        # Continue the share on the new link (encryption carries on).
+        if not pending_sharing:
+            phone.recv_sharing()  # the receiver's paired key encryption
+        phone.send_sharing(sp.PAIRED_KEY_ENCRYPTION, 4,
+                           pb((1, os.urandom(72)), (2, os.urandom(6))))
+        v1 = phone.recv_sharing()
+        self.assertEqual(v1.int(1), sp.PAIRED_KEY_RESULT)
+        phone.send_sharing(sp.PAIRED_KEY_RESULT, 5, pb((1, 3)))
+        data = os.urandom(1500000)
+        phone.send_sharing(sp.INTRODUCTION, 2, pb((1, pb((1, "fast.bin"), (3, 4), (4, len(data))))))
+        v1 = phone.recv_sharing()
+        self.assertEqual(v1.msg(3).int(1), sp.ACCEPT)
+        phone.send_file(4, data)
+        self.assertTrue(ui.done.wait(10))
+        self.assertIsNone(ui.failure)
+        with open(os.path.join(self.tmp, "fast.bin"), "rb") as fh:
+            self.assertEqual(fh.read(), data)
+
+
+class BluetoothFormatTest(unittest.TestCase):
+    def test_murmur3_vectors(self):
+        self.assertEqual(sp.murmur3_x64_128(b"hello")[0], 0xcbd8a7b341bd9b02)
+        self.assertEqual(sp.murmur3_x64_128(
+            b"The quick brown fox jumps over the lazy dog")[0], 0xe34bbc7bbc071b6c)
+
+    def test_bloom_filter(self):
+        bits = bytearray(10)
+        sp.bloom_add(bits, b"NearbySharing")
+        self.assertEqual(bits.hex(), "20000010020000030000")
+
+    def test_advertisement_layout(self):
+        info = sp.make_endpoint_info("JARVIS")
+        mac = bytes.fromhex("e470b8fea7da")
+        header, full = sp.ble_advertisements(b"SPB2", info, mac)
+        self.assertEqual(len(header), 17)            # fits a legacy BLE advertisement
+        self.assertEqual(header[0], 0x41)            # version 2, one GATT slot
+        self.assertEqual(header[15:], b"\x00\x00")   # no L2CAP PSM
+        self.assertEqual(full[0], 0x48)              # v2, socket v2, regular
+        self.assertEqual(full[1:4], bytes.fromhex("fc9f5e"))
+        n = int.from_bytes(full[4:8], "big")
+        conn = full[8:8 + n]
+        self.assertEqual(len(full), 8 + n + 2)       # + device token
+        self.assertEqual(conn[0], 0x23)
+        self.assertEqual(conn[4:8], b"SPB2")
+        self.assertEqual(conn[8], len(info))
+        self.assertEqual(conn[9:9 + len(info)], info)
+        self.assertEqual(conn[9 + len(info):15 + len(info)], mac)
 
 
 class UnitTest(unittest.TestCase):

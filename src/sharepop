@@ -33,7 +33,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 APP = "sharepop"
 SERVICE_TYPE = "_FC9F5ED42C8A._tcp"
 DEFAULT_PORT = 46337
@@ -146,6 +146,11 @@ class Msg:
 # Nearby Connections offline frame types (offline_wire_formats.proto)
 CONNECTION_REQUEST, CONNECTION_RESPONSE, PAYLOAD_TRANSFER = 1, 2, 3
 KEEP_ALIVE, DISCONNECTION = 5, 6
+BANDWIDTH_UPGRADE, BANDWIDTH_UPGRADE_RETRY = 4, 12
+# Bandwidth upgrade events and mediums
+UPGRADE_PATH_AVAILABLE, LAST_WRITE_TO_PRIOR_CHANNEL, SAFE_TO_CLOSE_PRIOR_CHANNEL = 1, 2, 3
+CLIENT_INTRODUCTION, UPGRADE_FAILURE, CLIENT_INTRODUCTION_ACK = 4, 5, 6
+MEDIUM_WIFI_DIRECT = 8
 # Payload types / packet types / flags
 BYTES, FILE = 1, 2
 DATA, CONTROL = 1, 2
@@ -246,7 +251,8 @@ class Channel:
 
     def _init_channel(self, sock):
         self.sock = sock
-        self.send_lock = threading.Lock()
+        self.send_lock = threading.Condition()
+        self.writes_paused = False
         self.encrypted = False
         self.in_seq = self.out_seq = 0
         self.closed = threading.Event()
@@ -287,8 +293,12 @@ class Channel:
         self.pin = pin_from_auth(auth)
 
     # ---- encryption layer ----
-    def send_secure(self, offline):
+    def send_secure(self, offline, force=False):
+        """Encrypt and send. During a bandwidth upgrade, ordinary writes wait
+        until the new connection takes over; force=True writes to the old one."""
         with self.send_lock:
+            while self.writes_paused and not force:
+                self.send_lock.wait()
             self.out_seq += 1
             d2d = pb((1, offline), (2, self.out_seq))
             iv = os.urandom(16)
@@ -350,10 +360,14 @@ class Channel:
 class Connection(Channel, threading.Thread):
     """Server side of a Quick Share transfer: a phone sends to this computer."""
 
-    def __init__(self, sock, addr, ui, download_dir):
+    def __init__(self, sock, addr, ui, download_dir, upgrader=None):
         threading.Thread.__init__(self, daemon=True)
         self._init_channel(sock)
         self.addr, self.ui = addr, ui
+        self.upgrader = upgrader      # offers a faster link (Wi-Fi Direct) if set
+        self.peer_mediums = []
+        self.new_sock = None
+        self.our_last_write = threading.Event()
         self.download_dir = download_dir
         self.sender_name, self.sender_kind = "Unknown device", "phone"
         self.bytes_buffers = {}
@@ -375,8 +389,18 @@ class Connection(Channel, threading.Thread):
         req = Msg(self.recv_frame()).msg(2)
         if req.int(1) != CONNECTION_REQUEST:
             raise TransferError("expected connection request")
-        self.sender_name, self.sender_kind = parse_endpoint_info(req.msg(2).bytes(6))
-        log("connection request from", self.sender_name, self.addr)
+        cr = req.msg(2)
+        self.sender_name, self.sender_kind = parse_endpoint_info(cr.bytes(6))
+        for v in cr.f.get(5, []):  # supported upgrade mediums, packed or not
+            if isinstance(v, bytes):
+                i = 0
+                while i < len(v):
+                    m, i = Msg._read_varint(v, i)
+                    self.peer_mediums.append(m)
+            else:
+                self.peer_mediums.append(v)
+        log("connection request from", self.sender_name, self.addr,
+            "mediums", self.peer_mediums)
 
         # UKEY2 ClientInit
         client_init_raw = self.recv_frame()
@@ -427,6 +451,8 @@ class Connection(Channel, threading.Thread):
             (1, 0), (3, 1), (4, pb((1, 100))))))  # status OK, ACCEPT, OS LINUX
         self.encrypted = True
         self.start_keep_alive()
+        if self.upgrader and MEDIUM_WIFI_DIRECT in self.peer_mediums:
+            threading.Thread(target=self._upgrade, daemon=True).start()
         self.send_sharing(PAIRED_KEY_ENCRYPTION, 4, pb(
             (1, os.urandom(72)), (2, os.urandom(6))))
 
@@ -447,6 +473,11 @@ class Connection(Channel, threading.Thread):
                     if not self.finished and self.accepted:
                         raise TransferError("%s stopped sharing" % self.sender_name)
                     break
+                elif ftype == BANDWIDTH_UPGRADE:
+                    self.on_upgrade_frame(v1.msg(5))
+                elif ftype == BANDWIDTH_UPGRADE_RETRY:
+                    r = v1.msg(13)
+                    log("upgrade retry from phone: mediums", r.f.get(1), "request", r.int(2))
                 else:
                     log("ignoring offline frame type", ftype)
             if self.finished:
@@ -465,6 +496,104 @@ class Connection(Channel, threading.Thread):
             except OSError:
                 pass
             self.ui.closed(self)
+
+    # ---- bandwidth upgrade: move from Bluetooth to Wi-Fi Direct ----
+    def _upgrade(self):
+        lsock = None
+        try:
+            info = self.upgrader.start()
+            if not info:
+                log("upgrade: no fast link available")
+                return
+            lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            lsock.bind(("0.0.0.0", 0))
+            lsock.listen(1)
+            port = lsock.getsockname()[1]
+            creds = pb((1, info["ssid"]), (2, info["password"]), (3, port),
+                       (4, info.get("freq", -1)), (5, info["ip"]))
+            path = pb((1, MEDIUM_WIFI_DIRECT), (6, creds), (7, False), (9, True))
+            log("upgrade: offering Wi-Fi Direct", info["ssid"], info["ip"], port)
+            self.send_secure(offline_frame(BANDWIDTH_UPGRADE, 5, pb(
+                (1, UPGRADE_PATH_AVAILABLE), (2, path))))
+            lsock.settimeout(45)
+            new, addr = lsock.accept()
+            new.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            new.settimeout(30)
+            log("upgrade: phone connected from", addr)
+            intro = Msg(self._recv_from(new)).msg(2)
+            if intro.int(1) != BANDWIDTH_UPGRADE or \
+                    intro.msg(5).int(1) != CLIENT_INTRODUCTION:
+                raise TransferError("expected client introduction")
+            log("upgrade: client introduction", intro.msg(5).msg(3).str(1))
+            ack = offline_frame(BANDWIDTH_UPGRADE, 5, pb((1, CLIENT_INTRODUCTION_ACK),
+                                                         (4, b"")))
+            new.sendall(struct.pack(">I", len(ack)) + ack)
+            new.settimeout(60)
+            self.new_sock = new
+            with self.send_lock:
+                self.writes_paused = True
+            self.send_secure(offline_frame(BANDWIDTH_UPGRADE, 5, pb(
+                (1, LAST_WRITE_TO_PRIOR_CHANNEL))), force=True)
+            self.our_last_write.set()
+            log("upgrade: sent last write on the old link")
+        except Exception as e:
+            log("upgrade failed:", repr(e))
+            with self.send_lock:
+                self.writes_paused = False
+                self.send_lock.notify_all()
+        finally:
+            if lsock:
+                lsock.close()
+
+    @staticmethod
+    def _recv_from(sock):
+        def exact(n):
+            buf = bytearray()
+            while len(buf) < n:
+                c = sock.recv(n - len(buf))
+                if not c:
+                    raise ConnectionError("closed")
+                buf += c
+            return bytes(buf)
+        (ln,) = struct.unpack(">I", exact(4))
+        if ln > MAX_FRAME:
+            raise TransferError("frame too large")
+        return exact(ln)
+
+    def on_upgrade_frame(self, bwu):
+        ev = bwu.int(1)
+        log("upgrade event from phone:", ev)
+        if ev == LAST_WRITE_TO_PRIOR_CHANNEL:
+            self.our_last_write.wait(10)
+            self.send_secure(offline_frame(BANDWIDTH_UPGRADE, 5, pb(
+                (1, SAFE_TO_CLOSE_PRIOR_CHANNEL))), force=True)
+        elif ev == SAFE_TO_CLOSE_PRIOR_CHANNEL and self.new_sock:
+            old = self.sock
+            bye = offline_frame(DISCONNECTION, 7, b"")  # plaintext on the old link
+            with self.send_lock:
+                try:
+                    old.sendall(struct.pack(">I", len(bye)) + bye)
+                except OSError:
+                    pass
+                self.sock = self.new_sock
+                self.writes_paused = False
+                self.send_lock.notify_all()
+            log("upgrade: now on Wi-Fi Direct")
+
+            def drain():
+                try:
+                    old.settimeout(3)
+                    old.recv(4096)
+                except OSError:
+                    pass
+                old.close()
+            threading.Thread(target=drain, daemon=True).start()
+        elif ev == UPGRADE_FAILURE:
+            log("upgrade: phone reported failure")
+            with self.send_lock:
+                self.writes_paused = False
+                self.send_lock.notify_all()
 
     def cleanup_partial(self):
         for f in self.files.values():
@@ -653,7 +782,9 @@ class Server:
             self.sock.bind((host, 0))
         self.port = self.sock.getsockname()[1]
         self.sock.listen(8)
-        self.endpoint_id = "".join(random.choice(string.ascii_letters + string.digits)
+        # Upper-case letters and digits, like Android's own endpoint ids: phones
+        # ignore Bluetooth advertisements whose id has lower-case letters.
+        self.endpoint_id = "".join(random.choice(string.ascii_uppercase + string.digits)
                                    for _ in range(4)).encode()
         self.avahi = None
         self.stopping = False
@@ -701,6 +832,302 @@ class Server:
         if self.avahi and self.avahi.poll() is None:
             self.avahi.terminate()
         self.sock.close()
+
+
+# --------------------------------------------------------------------------
+# Bluetooth: lets phones that turn off Wi-Fi for Quick Share (such as OnePlus)
+# find this computer over Bluetooth LE and connect over Bluetooth Classic.
+#
+# Same scheme as Google's Nearby Connections library: a small BLE
+# advertisement (service 0xFEF3) says "Quick Share receiver here, details in
+# my GATT server"; the phone reads the full advertisement (name, endpoint id,
+# Bluetooth address) from a GATT characteristic, then opens an RFCOMM socket
+# to the "NearbySharing" service. From there the protocol is the same as over
+# Wi-Fi.
+# --------------------------------------------------------------------------
+
+M64 = (1 << 64) - 1
+NEARBY_SERVICE_ID = b"NearbySharing"
+RFCOMM_UUID = "a82efa21-ae5c-3dde-9bbc-f16da7b16c5a"   # Java nameUUIDFromBytes(service id)
+COPRESENCE_UUID = "0000fef3-0000-1000-8000-00805f9b34fb"
+ADV_SLOT0_UUID = "00000000-0000-3000-8000-000000000000"
+RFCOMM_CHANNELS = (21, 22, 23, 24, 25)
+
+
+def _rotl64(x, r):
+    return ((x << r) | (x >> (64 - r))) & M64
+
+
+def _fmix64(k):
+    k ^= k >> 33
+    k = (k * 0xff51afd7ed558ccd) & M64
+    k ^= k >> 33
+    k = (k * 0xc4ceb9fe1a85ec53) & M64
+    return k ^ (k >> 33)
+
+
+def murmur3_x64_128(data, seed=0):
+    """MurmurHash3 x64 128-bit; returns (h1, h2)."""
+    c1, c2 = 0x87c37b91114253d5, 0x4cf5ad432745937f
+    h1 = h2 = seed
+    n = len(data)
+    nb = n // 16
+    for i in range(nb):
+        k1 = int.from_bytes(data[16 * i:16 * i + 8], "little")
+        k2 = int.from_bytes(data[16 * i + 8:16 * i + 16], "little")
+        k1 = (_rotl64((k1 * c1) & M64, 31) * c2) & M64
+        h1 ^= k1
+        h1 = (_rotl64(h1, 27) + h2) & M64
+        h1 = (h1 * 5 + 0x52dce729) & M64
+        k2 = (_rotl64((k2 * c2) & M64, 33) * c1) & M64
+        h2 ^= k2
+        h2 = (_rotl64(h2, 31) + h1) & M64
+        h2 = (h2 * 5 + 0x38495ab5) & M64
+    tail = data[16 * nb:]
+    if len(tail) > 8:
+        k2 = int.from_bytes(tail[8:], "little")
+        h2 ^= (_rotl64((k2 * c2) & M64, 33) * c1) & M64
+    if tail:
+        k1 = int.from_bytes(tail[:8], "little")
+        h1 ^= (_rotl64((k1 * c1) & M64, 31) * c2) & M64
+    h1 ^= n
+    h2 ^= n
+    h1 = (h1 + h2) & M64
+    h2 = (h2 + h1) & M64
+    h1, h2 = _fmix64(h1), _fmix64(h2)
+    h1 = (h1 + h2) & M64
+    h2 = (h2 + h1) & M64
+    return h1, h2
+
+
+def _int32(x):
+    x &= 0xffffffff
+    return x - (1 << 32) if x & 0x80000000 else x
+
+
+def bloom_add(bits, item):
+    """Nearby's 10-byte bloom filter (5 hashes from MurmurHash3)."""
+    h64 = murmur3_x64_128(item)[0]
+    a, b = _int32(h64), _int32(h64 >> 32)
+    nbits = len(bits) * 8
+    for i in range(1, 6):
+        c = _int32(a + i * b)
+        if c < 0:
+            c = ~c
+        p = c % nbits
+        bits[p // 8] |= 1 << (p % 8)
+
+
+def ble_advertisements(endpoint_id, endpoint_info, mac):
+    """(header for the BLE advertisement, full advertisement for GATT slot 0)."""
+    svc_hash = hashlib.sha256(NEARBY_SERVICE_ID).digest()[:3]
+    # Connections-level advertisement: version 1, P2P_POINT_TO_POINT (3)
+    conn = (bytes([(1 << 5) | 3]) + svc_hash + endpoint_id + bytes([len(endpoint_info)])
+            + endpoint_info + mac + b"\x00" + b"\x00")  # no UWB address, no extra flags
+    # Medium-level advertisement: version 2, socket version 2, regular (not fast)
+    token = hashlib.sha256(str(random.getrandbits(32)).encode()).digest()[:2]
+    full = (bytes([(2 << 5) | (2 << 2)]) + svc_hash + len(conn).to_bytes(4, "big")
+            + conn + token)
+    dummy = os.urandom(10)
+    bloom = bytearray(10)
+    bloom_add(bloom, dummy)
+    bloom_add(bloom, NEARBY_SERVICE_ID)
+    h = hashlib.sha256(dummy).digest()[:4]
+    h = hashlib.sha256(h + full).digest()[:4]
+    header = bytes([(2 << 5) | 1]) + bytes(bloom) + h + b"\x00\x00"  # 1 slot, PSM 0
+    return header, full
+
+
+class BluetoothReceiver:
+    """Advertises over BLE and accepts Quick Share connections over RFCOMM.
+
+    Needs BlueZ and a GLib main loop. Best effort: without Bluetooth, SharePop
+    still works over Wi-Fi. Re-registers when bluetoothd restarts.
+    """
+
+    ROOT = "/io/github/sharepop/bt"
+    PROFILE = ROOT + "/profile"
+    APP = ROOT + "/gatt"
+    SVC = APP + "/service0"
+    CHR = SVC + "/char0"
+    ADV = ROOT + "/adv"
+    XML = (
+        '<node>'
+        '<interface name="org.bluez.Profile1"><method name="Release"/>'
+        '<method name="NewConnection"><arg type="o" direction="in"/>'
+        '<arg type="h" direction="in"/><arg type="a{sv}" direction="in"/></method>'
+        '<method name="RequestDisconnection"><arg type="o" direction="in"/></method>'
+        '</interface>'
+        '<interface name="org.freedesktop.DBus.ObjectManager"><method name="GetManagedObjects">'
+        '<arg type="a{oa{sa{sv}}}" direction="out"/></method></interface>'
+        '<interface name="org.bluez.GattService1"><property name="UUID" type="s" access="read"/>'
+        '<property name="Primary" type="b" access="read"/></interface>'
+        '<interface name="org.bluez.GattCharacteristic1">'
+        '<method name="ReadValue"><arg type="a{sv}" direction="in"/>'
+        '<arg type="ay" direction="out"/></method>'
+        '<property name="UUID" type="s" access="read"/>'
+        '<property name="Service" type="o" access="read"/>'
+        '<property name="Flags" type="as" access="read"/></interface>'
+        '<interface name="org.bluez.LEAdvertisement1"><method name="Release"/>'
+        '<property name="Type" type="s" access="read"/>'
+        '<property name="ServiceData" type="a{sv}" access="read"/></interface>'
+        '</node>')
+
+    def __init__(self, name, endpoint_id, on_connection):
+        self.name, self.endpoint_id = name, endpoint_id
+        self.on_connection = on_connection   # called with (socket, device path)
+        self.bus = None
+        self.regs = []
+        self.adapter = None
+        self.full_adv = b""
+
+    def start(self):
+        try:
+            from gi.repository import Gio, GLib
+        except ImportError:
+            return
+        self.Gio, self.GLib = Gio, GLib
+        try:
+            self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+        except Exception as e:
+            log("bluetooth: no system bus:", e)
+            return
+        Gio.bus_watch_name_on_connection(self.bus, "org.bluez", Gio.BusNameWatcherFlags.NONE,
+                                         lambda *a: self._register(),
+                                         lambda *a: self._unexport())
+
+    # ---- D-Bus objects we export ----
+    def _export(self):
+        GLib, Gio = self.GLib, self.Gio
+        ifaces = {i.name: i for i in Gio.DBusNodeInfo.new_for_xml(self.XML).interfaces}
+        svc = {"UUID": GLib.Variant("s", COPRESENCE_UUID), "Primary": GLib.Variant("b", True)}
+        chr_ = {"UUID": GLib.Variant("s", ADV_SLOT0_UUID), "Service": GLib.Variant("o", self.SVC),
+                "Flags": GLib.Variant("as", ["read"])}
+        adv = {"Type": GLib.Variant("s", "peripheral"),
+               "ServiceData": GLib.Variant("a{sv}", {
+                   "fef3": GLib.Variant("ay", self.header)})}
+
+        def profile_call(conn, sender, path, iface, method, params, inv):
+            if method == "NewConnection":
+                dev, idx, _props = params.unpack()
+                try:
+                    fd = inv.get_message().get_unix_fd_list().get(idx)
+                    log("bluetooth: connection from", dev)
+                    self.on_connection(socket.socket(fileno=fd), dev)
+                except Exception as e:
+                    log("bluetooth: bad connection:", e)
+            inv.return_value(None)
+
+        def objects_call(conn, sender, path, iface, method, params, inv):
+            inv.return_value(GLib.Variant("(a{oa{sa{sv}}})", ({
+                self.SVC: {"org.bluez.GattService1": svc},
+                self.CHR: {"org.bluez.GattCharacteristic1": chr_}},)))
+
+        def read_call(conn, sender, path, iface, method, params, inv):
+            opts = params.unpack()[0]
+            off = int(opts.get("offset", 0))
+            log("bluetooth: advertisement read by", opts.get("device"))
+            inv.return_value(GLib.Variant("(ay)", (self.full_adv[off:],)))
+
+        def getter(props):
+            return lambda c, s, p, i, name: props.get(name)
+
+        reg = self.bus.register_object
+        self.regs = [
+            reg(self.PROFILE, ifaces["org.bluez.Profile1"], profile_call, None, None),
+            reg(self.APP, ifaces["org.freedesktop.DBus.ObjectManager"], objects_call, None, None),
+            reg(self.SVC, ifaces["org.bluez.GattService1"], None, getter(svc), None),
+            reg(self.CHR, ifaces["org.bluez.GattCharacteristic1"], read_call, getter(chr_), None),
+            reg(self.ADV, ifaces["org.bluez.LEAdvertisement1"],
+                lambda *a: a[-1].return_value(None), getter(adv), None),
+        ]
+
+    def _unexport(self):
+        for r in self.regs:
+            self.bus.unregister_object(r)
+        self.regs = []
+
+    # ---- registration with BlueZ ----
+    def _find_adapter(self):
+        objs = self.bus.call_sync("org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
+                                  "GetManagedObjects", None, None, 0, 5000, None).unpack()[0]
+        for path, ifaces in sorted(objs.items()):
+            if "org.bluez.LEAdvertisingManager1" in ifaces and "org.bluez.GattManager1" in ifaces:
+                return path, ifaces["org.bluez.Adapter1"].get("Address")
+        return None, None
+
+    def _register(self):
+        GLib = self.GLib
+        try:
+            self.adapter, address = self._find_adapter()
+        except Exception as e:
+            log("bluetooth: BlueZ not usable:", e)
+            return
+        if not self.adapter or not address:
+            log("bluetooth: no adapter with BLE advertising")
+            return
+        mac = bytes.fromhex(address.replace(":", ""))
+        self.header, self.full_adv = ble_advertisements(
+            self.endpoint_id, make_endpoint_info(self.name), mac)
+        self._unexport()
+        self._export()
+
+        def done(what):
+            def cb(bus, res):
+                try:
+                    bus.call_finish(res)
+                    log("bluetooth:", what, "registered")
+                except Exception as e:
+                    log("bluetooth:", what, "failed:", e)
+            return cb
+        self._register_profile(0)
+        self.bus.call("org.bluez", self.adapter, "org.bluez.GattManager1",
+                      "RegisterApplication", GLib.Variant("(oa{sv})", (self.APP, {})),
+                      None, 0, -1, None, done("GATT service"))
+        self.bus.call("org.bluez", self.adapter, "org.bluez.LEAdvertisingManager1",
+                      "RegisterAdvertisement", GLib.Variant("(oa{sv})", (self.ADV, {})),
+                      None, 0, -1, None, done("BLE advertisement"))
+
+    def _register_profile(self, attempt):
+        # The RFCOMM channel must be explicit, or BlueZ leaves it out of the SDP
+        # record and phones cannot find where to connect.
+        GLib = self.GLib
+        if attempt >= len(RFCOMM_CHANNELS):
+            log("bluetooth: no free RFCOMM channel")
+            return
+        opts = {"Name": GLib.Variant("s", "NearbySharing"),
+                "Role": GLib.Variant("s", "server"),
+                "Channel": GLib.Variant("q", RFCOMM_CHANNELS[attempt]),
+                "RequireAuthentication": GLib.Variant("b", False),
+                "RequireAuthorization": GLib.Variant("b", False)}
+
+        def cb(bus, res):
+            try:
+                bus.call_finish(res)
+                log("bluetooth: RFCOMM channel", RFCOMM_CHANNELS[attempt], "registered")
+            except Exception as e:
+                if "AlreadyExists" in str(e):
+                    return  # still registered from before
+                log("bluetooth: RFCOMM channel", RFCOMM_CHANNELS[attempt], "failed:", e)
+                self._register_profile(attempt + 1)
+        self.bus.call("org.bluez", "/org/bluez", "org.bluez.ProfileManager1", "RegisterProfile",
+                      GLib.Variant("(osa{sv})", (self.PROFILE, RFCOMM_UUID, opts)),
+                      None, 0, -1, None, cb)
+
+    def stop(self):
+        if not self.bus or not self.adapter:
+            return
+        calls = [(self.adapter, "org.bluez.LEAdvertisingManager1", "UnregisterAdvertisement",
+                  self.ADV),
+                 (self.adapter, "org.bluez.GattManager1", "UnregisterApplication", self.APP),
+                 ("/org/bluez", "org.bluez.ProfileManager1", "UnregisterProfile", self.PROFILE)]
+        for path, iface, method, arg in calls:
+            try:
+                self.bus.call_sync("org.bluez", path, iface, method,
+                                   self.GLib.Variant("(o)", (arg,)), None, 0, 2000, None)
+            except Exception:
+                pass
+        self._unexport()
 
 
 # --------------------------------------------------------------------------
@@ -1606,7 +2033,7 @@ def default_name():
 
 
 def load_config():
-    cfg = {"name": None, "folder": None, "port": DEFAULT_PORT}
+    cfg = {"name": None, "folder": None, "port": DEFAULT_PORT, "bluetooth": True}
     try:
         with open(CONFIG_FILE) as fh:
             cfg.update(json.load(fh))
@@ -1702,6 +2129,9 @@ def main():
                     "on) the background receiver; use --send to send files to a phone.")
     ap.add_argument("--name", help="name phones see for this computer (saved)")
     ap.add_argument("--folder", help="where received files go (saved)")
+    ap.add_argument("--bluetooth", choices=["on", "off"],
+                    help="also be visible over Bluetooth, for phones that turn off "
+                         "Wi-Fi for Quick Share (saved, default on)")
     ap.add_argument("--port", type=int, help="TCP port to listen on (saved, default %d)"
                     % DEFAULT_PORT)
     ap.add_argument("--send", nargs="*", metavar="FILE",
@@ -1738,6 +2168,9 @@ def main():
         changed = True
     if args.port is not None:
         cfg["port"] = args.port
+        changed = True
+    if args.bluetooth is not None:
+        cfg["bluetooth"] = args.bluetooth == "on"
         changed = True
     if changed:
         save_config(cfg)
@@ -1785,10 +2218,17 @@ def main():
     ui = GtkUI(folder)
     server = Server(name, int(cfg.get("port") or DEFAULT_PORT), folder, ui)
     server.start()
+    bt = None
+    if cfg.get("bluetooth", True):
+        bt = BluetoothReceiver(name, server.endpoint_id,
+                               lambda sock, dev: Connection(sock, dev, ui, folder).start())
+        bt.start()
     print("SharePop %s: visible to Android phones as \"%s\" (port %d). "
           "Files go to %s." % (VERSION, name, server.port, folder), flush=True)
 
     def shutdown(*_):
+        if bt:
+            bt.stop()
         server.stop()
         ui.quit()
         return False

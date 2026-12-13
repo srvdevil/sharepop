@@ -22,6 +22,7 @@ Section: net
 Priority: optional
 Architecture: all
 Depends: python3, python3-gi, gir1.2-gtk-3.0, python3-cryptography, avahi-daemon, avahi-utils, libnotify-bin, xdg-utils
+Recommends: bluez
 Installed-Size: $(du -sk "$ROOT/usr" | cut -f1)
 Maintainer: SharePop contributors <noreply@github.com>
 Homepage: https://github.com/srvdevil/sharepop
@@ -30,6 +31,7 @@ Description: Quick Share for Linux: send and receive files with Android phones
  the same Wi-Fi network. Asks before accepting, shows the matching PIN, and
  saves files to Downloads. Links and text go to the clipboard. Sends files
  to nearby phones too (right-click > Send to phone, or sharepop --send).
+ Also visible over Bluetooth, for phones that turn off Wi-Fi for Quick Share.
  Unofficial; not affiliated with Google.
 CTRL
 cat > "$ROOT/DEBIAN/postinst" <<'POST'
