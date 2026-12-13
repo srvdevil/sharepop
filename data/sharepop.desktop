@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SharePop
+GenericName=Quick Share Receiver
+Comment=Receive files from Android phones with Quick Share
+Exec=sharepop
+Icon=sharepop
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+Keywords=quick share;nearby share;android;phone;receive;airdrop;files;

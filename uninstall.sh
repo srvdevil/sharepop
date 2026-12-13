@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Remove SharePop for the current user. Received files are never touched.
+set -u
+BIN="${XDG_BIN_HOME:-$HOME/.local/bin}"
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+
+if [ -x "$BIN/sharepop" ]; then "$BIN/sharepop" --quit >/dev/null 2>&1
+elif command -v sharepop >/dev/null; then sharepop --quit >/dev/null 2>&1; fi
+rm -f "$BIN/sharepop" "$CONF/autostart/sharepop.desktop" "$DATA/applications/sharepop.desktop" \
+      "$DATA/icons/hicolor/scalable/apps/sharepop.svg"
+rm -rf "$CONF/sharepop"
+echo "SharePop removed. Files you received are still in your Downloads folder."

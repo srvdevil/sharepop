@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""End-to-end test: a fake Android phone sends to the real SharePop receiver.
+
+Runs the receiver in-process with a headless UI, then plays the phone's side of
+the protocol (connection request, UKEY2, encrypted payload frames) over TCP.
+
+    python3 tests/test_protocol.py
+"""
+
+import hashlib
+import hmac
+import importlib.machinery
+import importlib.util
+import os
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_loader = importlib.machinery.SourceFileLoader(
+    "sharepop", os.path.join(HERE, "..", "src", "sharepop"))
+_spec = importlib.util.spec_from_loader("sharepop", _loader)
+sp = importlib.util.module_from_spec(_spec)
+_loader.exec_module(sp)
+pb, Msg = sp.pb, sp.Msg
+
+
+class HeadlessUI:
+    def __init__(self, accept=True):
+        self.accept = accept
+        self.asked = []
+        self.done = threading.Event()
+        self.result = None
+        self.failure = None
+        self.progress_calls = 0
+
+    def ask(self, conn, answer):
+        self.asked.append((conn.sender_name, conn.pin, sp.describe(conn)))
+        answer(self.accept)
+
+    def progress(self, conn, done, total):
+        self.progress_calls += 1
+
+    def finished(self, conn, files, texts, wifi):
+        self.result = (files, texts, wifi)
+        self.done.set()
+
+    def failed(self, conn, message):
+        self.failure = message
+        self.done.set()
+
+    def closed(self, conn):
+        self.done.set()
+
+    def notify(self, title, body):
+        pass
+
+
+OPEN_PHONES = []
+
+
+class FakePhone:
+    """Client (sender) side of the protocol, written independently of the server."""
+
+    def __init__(self, port, name="Test Pixel"):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        OPEN_PHONES.append(self)
+        self.name = name
+        self.in_seq = self.out_seq = 0
+
+    def send(self, data):
+        self.sock.sendall(struct.pack(">I", len(data)) + data)
+
+    def recv(self):
+        hdr = self._exact(4)
+        return self._exact(struct.unpack(">I", hdr)[0])
+
+    def _exact(self, n):
+        buf = b""
+        while len(buf) < n:
+            c = self.sock.recv(n - len(buf))
+            if not c:
+                raise ConnectionError("closed")
+            buf += c
+        return buf
+
+    def handshake(self):
+        info = sp.make_endpoint_info(self.name, device_type=1)
+        self.send(sp.offline_frame(sp.CONNECTION_REQUEST, 2, pb(
+            (1, "ABCD"), (6, info), (5, [5]))))
+
+        key = ec.generate_private_key(ec.SECP256R1())
+        n = key.public_key().public_numbers()
+        gpk = pb((1, 1), (2, pb((1, sp.java_bigint_bytes(n.x)), (2, sp.java_bigint_bytes(n.y)))))
+        client_finish = pb((1, 4), (2, pb((1, gpk))))
+        commitment = hashlib.sha512(client_finish).digest()
+        client_init = pb((1, 2), (2, pb(
+            (1, 1), (2, os.urandom(32)),
+            (3, [pb((1, 200), (2, os.urandom(64))), pb((1, 100), (2, commitment))]),
+            (4, "AES_256_CBC-HMAC_SHA256"))))
+        self.send(client_init)
+        server_init = self.recv()
+        si = Msg(Msg(server_init).bytes(2))
+        assert si.int(3) == 100
+        peer = Msg(si.bytes(4)).msg(2)
+        pub = ec.EllipticCurvePublicNumbers(
+            int.from_bytes(peer.bytes(1), "big"), int.from_bytes(peer.bytes(2), "big"),
+            ec.SECP256R1()).public_key()
+        self.send(client_finish)
+
+        dhs = hashlib.sha256(key.exchange(ec.ECDH(), pub)).digest()
+        t = client_init + server_init
+        auth = sp.hkdf(dhs, b"UKEY2 v1 auth", t)
+        nxt = sp.hkdf(dhs, b"UKEY2 v1 next", t)
+        c = sp.hkdf(nxt, sp.D2D_SALT, b"client")
+        s = sp.hkdf(nxt, sp.D2D_SALT, b"server")
+        # Client perspective: encrypt with the client keys, decrypt with the server keys.
+        self.enc_key = sp.hkdf(c, sp.SECUREMESSAGE_SALT, b"ENC:2")
+        self.send_hmac = sp.hkdf(c, sp.SECUREMESSAGE_SALT, b"SIG:1")
+        self.dec_key = sp.hkdf(s, sp.SECUREMESSAGE_SALT, b"ENC:2")
+        self.recv_hmac = sp.hkdf(s, sp.SECUREMESSAGE_SALT, b"SIG:1")
+        self.pin = sp.pin_from_auth(auth)
+
+        self.send(sp.offline_frame(sp.CONNECTION_RESPONSE, 3, pb((3, 1), (4, pb((1, 1))))))
+        resp = Msg(self.recv()).msg(2)
+        assert resp.int(1) == sp.CONNECTION_RESPONSE and resp.msg(3).int(3) == 1
+
+    def send_secure(self, offline):
+        self.out_seq += 1
+        d2d = pb((1, offline), (2, self.out_seq))
+        iv = os.urandom(16)
+        p = padding.PKCS7(128).padder()
+        e = Cipher(algorithms.AES(self.enc_key), modes.CBC(iv)).encryptor()
+        body = e.update(p.update(d2d) + p.finalize()) + e.finalize()
+        hb = pb((1, pb((1, 1), (2, 2), (5, iv), (6, pb((1, 13), (2, 1))))), (2, body))
+        self.send(pb((1, hb), (2, hmac.new(self.send_hmac, hb, hashlib.sha256).digest())))
+
+    def recv_secure(self):
+        sm = Msg(self.recv())
+        hb_raw = sm.bytes(1)
+        assert hmac.compare_digest(hmac.new(self.recv_hmac, hb_raw, hashlib.sha256).digest(),
+                                   sm.bytes(2))
+        hb = Msg(hb_raw)
+        d = Cipher(algorithms.AES(self.dec_key), modes.CBC(hb.msg(1).bytes(5))).decryptor()
+        u = padding.PKCS7(128).unpadder()
+        d2d = Msg(u.update(d.update(hb.bytes(2)) + d.finalize()) + u.finalize())
+        self.in_seq += 1
+        assert d2d.int(2) == self.in_seq, "server sequence number"
+        return Msg(d2d.bytes(1)).msg(2)
+
+    def recv_sharing(self):
+        """Next sharing frame (V1Frame), skipping keep-alives."""
+        buf = b""
+        while True:
+            v1 = self.recv_secure()
+            if v1.int(1) == sp.KEEP_ALIVE:
+                continue
+            if v1.int(1) == sp.DISCONNECTION:
+                return None
+            ch = v1.msg(4).msg(3)
+            buf += ch.bytes(3)
+            if ch.int(1) & 1:
+                return Msg(buf).msg(2)
+
+    def send_bytes(self, pid, data):
+        hdr = pb((1, pid), (2, sp.BYTES), (3, len(data)))
+        self.send_secure(sp.offline_frame(sp.PAYLOAD_TRANSFER, 4, pb(
+            (1, 1), (2, hdr), (3, pb((1, 0), (2, 0), (3, data))))))
+        self.send_secure(sp.offline_frame(sp.PAYLOAD_TRANSFER, 4, pb(
+            (1, 1), (2, hdr), (3, pb((1, 1), (2, len(data)))))))
+
+    def send_sharing(self, ftype, field, body):
+        self.send_bytes(1234567, sp.sharing_frame(ftype, field, body))
+
+    def send_file(self, pid, data, chunk=512 * 1024):
+        hdr = pb((1, pid), (2, sp.FILE), (3, len(data)))
+        for off in range(0, len(data), chunk):
+            self.send_secure(sp.offline_frame(sp.PAYLOAD_TRANSFER, 4, pb(
+                (1, 1), (2, hdr), (3, pb((1, 0), (2, off), (3, data[off:off + chunk]))))))
+        self.send_secure(sp.offline_frame(sp.PAYLOAD_TRANSFER, 4, pb(
+            (1, 1), (2, hdr), (3, pb((1, 1), (2, len(data)))))))
+
+    def negotiate(self, intro):
+        v1 = self.recv_sharing()
+        assert v1.int(1) == sp.PAIRED_KEY_ENCRYPTION
+        self.send_sharing(sp.PAIRED_KEY_ENCRYPTION, 4, pb((1, os.urandom(72)), (2, os.urandom(6))))
+        v1 = self.recv_sharing()
+        assert v1.int(1) == sp.PAIRED_KEY_RESULT and v1.msg(5).int(1) == 3
+        self.send_sharing(sp.PAIRED_KEY_RESULT, 5, pb((1, 3)))
+        self.send_sharing(sp.INTRODUCTION, 2, intro)
+        v1 = self.recv_sharing()
+        assert v1.int(1) == sp.RESPONSE
+        return v1.msg(3).int(1)
+
+
+class ProtocolTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        while OPEN_PHONES:
+            OPEN_PHONES.pop().sock.close()
+
+    def start(self, ui):
+        server = sp.Server("Test PC", 0, self.tmp, ui)
+        threading.Thread(target=server._accept_loop, daemon=True).start()
+        self.addCleanup(server.stop)
+        return server.port
+
+    def test_files_and_text(self):
+        ui = HeadlessUI(accept=True)
+        phone = FakePhone(self.start(ui))
+        phone.handshake()
+        big = os.urandom(3 * 1024 * 1024 + 123)
+        small = "héllo wörld\n".encode()
+        neg_id = -42  # payload ids are int64 and may be negative
+        intro = pb(
+            (1, [pb((1, "photo.jpg"), (2, 1), (3, 11), (4, len(big)), (5, "image/jpeg")),
+                 pb((1, "../../evil.txt"), (2, 5), (3, neg_id), (4, len(small)))]),
+            (2, [pb((2, "https://example.com"), (3, 2), (4, 77), (5, 19))]))
+        self.assertEqual(phone.negotiate(intro), sp.ACCEPT)
+        self.assertEqual(ui.asked[0][0], "Test Pixel")
+        self.assertEqual(ui.asked[0][1], phone.pin, "PIN must match on both sides")
+        phone.send_file(11, big)
+        phone.send_file(neg_id, small)
+        phone.send_bytes(77, b"https://example.com")
+        self.assertTrue(ui.done.wait(10))
+        self.assertIsNone(ui.failure)
+        files, texts, _ = ui.result
+        names = sorted(os.listdir(self.tmp))
+        self.assertEqual(names, ["evil.txt", "photo.jpg"], "no path traversal")
+        with open(os.path.join(self.tmp, "photo.jpg"), "rb") as fh:
+            self.assertEqual(fh.read(), big)
+        with open(os.path.join(self.tmp, "evil.txt"), "rb") as fh:
+            self.assertEqual(fh.read(), small)
+        self.assertEqual(texts, [("https://example.com", sp.TEXT_URL)])
+        self.assertIsNone(phone.recv_sharing(), "server should send disconnection")
+
+    def test_decline(self):
+        ui = HeadlessUI(accept=False)
+        phone = FakePhone(self.start(ui))
+        phone.handshake()
+        intro = pb((1, pb((1, "a.bin"), (3, 5), (4, 10))))
+        self.assertEqual(phone.negotiate(intro), sp.REJECT)
+        self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_existing_file_not_overwritten(self):
+        with open(os.path.join(self.tmp, "a.txt"), "w") as fh:
+            fh.write("keep me")
+        ui = HeadlessUI()
+        phone = FakePhone(self.start(ui))
+        phone.handshake()
+        phone.negotiate(pb((1, pb((1, "a.txt"), (3, 5), (4, 3)))))
+        phone.send_file(5, b"new")
+        self.assertTrue(ui.done.wait(10))
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["a (1).txt", "a.txt"])
+        with open(os.path.join(self.tmp, "a.txt")) as fh:
+            self.assertEqual(fh.read(), "keep me")
+
+    def test_sender_disconnects_midway_removes_partial(self):
+        ui = HeadlessUI()
+        phone = FakePhone(self.start(ui))
+        phone.handshake()
+        phone.negotiate(pb((1, pb((1, "big.bin"), (3, 9), (4, 1000)))))
+        hdr = pb((1, 9), (2, sp.FILE), (3, 1000))
+        phone.send_secure(sp.offline_frame(sp.PAYLOAD_TRANSFER, 4, pb(
+            (1, 1), (2, hdr), (3, pb((1, 0), (2, 0), (3, b"x" * 100))))))
+        phone.sock.close()
+        self.assertTrue(ui.done.wait(10))
+        self.assertIsNotNone(ui.failure)
+        self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_tampered_message_rejected(self):
+        ui = HeadlessUI()
+        phone = FakePhone(self.start(ui))
+        phone.handshake()
+        phone.recv_sharing()
+        phone.send_hmac = os.urandom(32)  # wrong key: signature check must fail
+        phone.send_sharing(sp.PAIRED_KEY_RESULT, 5, pb((1, 3)))
+        self.assertTrue(ui.done.wait(10))
+        self.assertEqual(ui.asked, [])
+
+
+class UnitTest(unittest.TestCase):
+    def test_pb_roundtrip(self):
+        m = Msg(pb((1, -5), (2, "x"), (3, [1, 2]), (4, True)))
+        self.assertEqual(m.int(1), -5)
+        self.assertEqual(m.str(2), "x")
+        self.assertEqual(m.f[3], [1, 2])
+        self.assertEqual(m.int(4), 1)
+
+    def test_endpoint_info(self):
+        info = sp.make_endpoint_info("Sam's Galaxy", device_type=1)
+        self.assertEqual(sp.parse_endpoint_info(info), ("Sam's Galaxy", "phone"))
+
+    def test_service_name(self):
+        s = sp.Server("x", 0, "/tmp", HeadlessUI())
+        try:
+            raw = sp.base64.urlsafe_b64decode(s.service_name() + "==")
+            self.assertEqual(raw[0], 0x23)
+            self.assertEqual(raw[5:], b"\xfc\x9f\x5e\x00\x00")
+        finally:
+            s.stop()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

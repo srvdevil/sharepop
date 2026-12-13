@@ -1,0 +1,111 @@
+# SharePop
+
+**Quick Share for Linux.** Share from your Android phone, pick your computer, and the file lands in your Downloads folder. Like AirDrop, but for Android and Linux.
+
+![SharePop asking to accept a transfer](docs/screenshot.png)
+
+- **Shows up in the Quick Share sheet** of any Android phone on the same Wi-Fi network. No app to install on the phone.
+- **Asks first.** A popup shows who is sending, what they are sending, and a PIN that matches the one on the phone. Nothing is saved until you click **Accept**.
+- **Files, links, text and Wi-Fi networks.** Files go to Downloads. Links and text are copied to your clipboard, with a button to open links. Shared Wi-Fi networks get a **Connect** button.
+- **Fast.** Files go straight over your Wi-Fi network at full speed, encrypted end to end.
+- **Light.** One small Python script, no tray icon, no Electron. It sits in the background until a phone sends something.
+- **Safe with your files.** Never overwrites anything (a second `photo.jpg` is saved as `photo (1).jpg`), ignores folder names in what it receives, and removes half-received files if a transfer is cancelled.
+
+## Requirements
+
+- An Android phone with **Quick Share** (formerly Nearby Share). That is most Android phones from the last few years, including Samsung.
+- The phone and this computer on the **same Wi-Fi network**.
+- `python3` with GTK 3 bindings and `python3-cryptography`, plus `avahi-daemon`, `avahi-utils` and `notify-send`. The installer adds them for you on apt, dnf and pacman systems. Most desktops already have them.
+- Tested on Linux Mint (Cinnamon, X11). It uses only GTK and standard desktop notifications, so other desktops and Wayland should work too.
+
+## Install
+
+### Debian, Ubuntu, Linux Mint (.deb)
+
+Download `sharepop_<version>_all.deb` from the [Releases](../../releases) page, then:
+
+```bash
+sudo apt install ./sharepop_1.0.0_all.deb
+```
+
+Log out and back in, or run `sharepop` once. It starts at login from then on.
+
+### Any distro (per user, from source)
+
+```bash
+git clone https://github.com/srvdevil/sharepop.git
+cd sharepop
+./install.sh
+```
+
+This installs to `~/.local/bin`, adds a menu entry and an autostart entry, and starts SharePop right away.
+
+## Usage
+
+On your phone, tap **Share** on any photo, file or link, choose **Quick Share**, and pick your computer. On the computer, check that the PIN matches and click **Accept**.
+
+If your computer doesn't appear, set the phone's Quick Share visibility to **Everyone** (Quick Share settings → *Who can share with you* / *Visibility*). Your computer is not linked to your Google account, so *Your devices* and *Contacts* modes can't see it.
+
+From a terminal:
+
+```bash
+sharepop                      # start in the background (or say it's already on)
+sharepop --status             # is it running, what name, which folder
+sharepop --name "My Laptop"   # change the name phones see
+sharepop --folder ~/Phone     # save received files somewhere else
+sharepop --quit               # stop; phones can no longer see this computer
+sharepop --version
+```
+
+Settings are saved in `~/.config/sharepop/config.json`. By default, phones see your computer's hostname and files go to your Downloads folder.
+
+## Troubleshooting
+
+**The computer doesn't show up on the phone.**
+
+1. Make sure both are on the same Wi-Fi network (not a guest network, and not a network that isolates devices from each other).
+2. Run `sharepop --status` to check it is running.
+3. Check that phones can find it: `avahi-browse -rt _FC9F5ED42C8A._tcp` should list your computer.
+4. If you use a firewall, allow mDNS and SharePop's port:
+
+   ```bash
+   sudo ufw allow 5353/udp
+   sudo ufw allow 46337/tcp
+   ```
+
+**It shows up, but the transfer fails right away.** Usually a firewall blocking port 46337 (see above). You can change the port with `sharepop --port 50000`.
+
+**See what is going on.** Stop it with `sharepop --quit`, then run `SHAREPOP_DEBUG=1 sharepop` in a terminal and send something.
+
+## Uninstall
+
+```bash
+./uninstall.sh
+```
+
+For the .deb: `sudo apt remove sharepop`. Files you received stay where they are.
+
+## How it works
+
+SharePop speaks the Quick Share protocol over your local network. It announces itself with mDNS through Avahi, so Android lists it as a nearby device. When a phone connects, the two run Google's UKEY2 key exchange (P-256 ECDH). From that, both sides compute the 4-digit PIN and the AES-256 and HMAC-SHA256 keys that encrypt and sign everything that follows. The phone then describes what it wants to send, SharePop asks you, and the files stream in as encrypted chunks written straight to disk.
+
+Everything is in one Python file, [`src/sharepop`](src/sharepop), including a tiny protobuf encoder, so the only library it needs is `cryptography`. The protocol was worked out by the [NearDrop](https://github.com/grishka/NearDrop) project for macOS; its [protocol notes](https://github.com/grishka/NearDrop/blob/master/PROTOCOL.md) are the best description available.
+
+To run the tests (a simulated phone sends files to a real SharePop server):
+
+```bash
+python3 tests/test_protocol.py
+```
+
+### Limitations
+
+- Receive only. Sending from Linux to a phone isn't supported yet.
+- Wi-Fi only. Quick Share's Bluetooth and Wi-Fi Direct modes are not supported, so both devices need to be on the same network.
+- Apps (APK sharing) are declined. Files, links, text and Wi-Fi networks work.
+- iPhones can't use Quick Share. For those, try [LocalSend](https://localsend.org).
+
+## License
+
+MIT
+
+SharePop is an independent project. It is not affiliated with or endorsed by Google. Android and Quick Share are trademarks of Google LLC.
