@@ -1,0 +1,8 @@
+[Nemo Action]
+Name=Send to phone
+Comment=Send the selected files to a nearby Android phone with Quick Share (SharePop)
+Exec=sharepop --send %F
+Icon-Name=sharepop
+Selection=notnone
+Extensions=nodirs;
+Quote=double

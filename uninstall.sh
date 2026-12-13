@@ -8,6 +8,7 @@ DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 if [ -x "$BIN/sharepop" ]; then "$BIN/sharepop" --quit >/dev/null 2>&1
 elif command -v sharepop >/dev/null; then sharepop --quit >/dev/null 2>&1; fi
 rm -f "$BIN/sharepop" "$CONF/autostart/sharepop.desktop" "$DATA/applications/sharepop.desktop" \
-      "$DATA/icons/hicolor/scalable/apps/sharepop.svg"
+      "$DATA/icons/hicolor/scalable/apps/sharepop.svg" "$DATA/nemo/actions/sharepop.nemo_action" \
+      "$DATA/nautilus/scripts/Send to phone"
 rm -rf "$CONF/sharepop"
 echo "SharePop removed. Files you received are still in your Downloads folder."

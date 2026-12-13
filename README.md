@@ -1,12 +1,13 @@
 # SharePop
 
-**Quick Share for Linux.** Share from your Android phone, pick your computer, and the file lands in your Downloads folder. Like AirDrop, but for Android and Linux.
+**Quick Share for Linux.** Share from your Android phone, pick your computer, and the file lands in your Downloads folder. Right-click a file on the computer to send it the other way. Like AirDrop, but for Android and Linux.
 
 ![SharePop asking to accept a transfer](docs/screenshot.png)
 
 - **Shows up in the Quick Share sheet** of any Android phone on the same Wi-Fi network. No app to install on the phone.
 - **Asks first.** A popup shows who is sending, what they are sending, and a PIN that matches the one on the phone. Nothing is saved until you click **Accept**.
 - **Files, links, text and Wi-Fi networks.** Files go to Downloads. Links and text are copied to your clipboard, with a button to open links. Shared Wi-Fi networks get a **Connect** button.
+- **Sends too.** Right-click files and choose **Send to phone**, pick the phone from the list, and it arrives in the phone's Quick Share like from any other device.
 - **Fast.** Files go straight over your Wi-Fi network at full speed, encrypted end to end.
 - **Light.** One small Python script, no tray icon, no Electron. It sits in the background until a phone sends something.
 - **Safe with your files.** Never overwrites anything (a second `photo.jpg` is saved as `photo (1).jpg`), ignores folder names in what it receives, and removes half-received files if a transfer is cancelled.
@@ -46,10 +47,18 @@ On your phone, tap **Share** on any photo, file or link, choose **Quick Share**,
 
 If your computer doesn't appear, set the phone's Quick Share visibility to **Everyone** (Quick Share settings → *Who can share with you* / *Visibility*). Your computer is not linked to your Google account, so *Your devices* and *Contacts* modes can't see it.
 
+### Sending to a phone
+
+Right-click one or more files in the file manager and choose **Send to phone** (Nemo on Cinnamon; on GNOME it's under *Scripts*). Or open **SharePop → Send files to a phone** from the app menu, or use the terminal. Pick the phone from the list, check the PIN, and accept on the phone.
+
+The phone shows up when its screen is on and Quick Share is open or set to be visible. SharePop also sends the same Bluetooth signal a phone sends when its share sheet opens, which wakes up nearby phones. A phone set to *Contacts* or *Your devices* is listed without a name and won't accept from a computer that isn't signed in to Google, so set it to **Everyone**.
+
 From a terminal:
 
 ```bash
-sharepop                      # start in the background (or say it's already on)
+sharepop --send photo.jpg notes.pdf     # send files (no files: opens a file chooser)
+sharepop --text "https://example.com"   # send a link or some text
+sharepop                      # start the receiver in the background (or say it's already on)
 SHAREPOP_DEBUG=1 sharepop     # run in this terminal and show what is happening
 sharepop --status             # is it running, what name, which folder
 sharepop --name "My Laptop"   # change the name phones see
@@ -98,7 +107,9 @@ SharePop speaks the Quick Share protocol over your local network. It announces i
 
 Everything is in one Python file, [`src/sharepop`](src/sharepop), including a tiny protobuf encoder, so the only library it needs is `cryptography`. The protocol was worked out by the [NearDrop](https://github.com/grishka/NearDrop) project for macOS; its [protocol notes](https://github.com/grishka/NearDrop/blob/master/PROTOCOL.md) are the best description available.
 
-To run the tests (a simulated phone sends files to a real SharePop server):
+Sending is the same protocol the other way round: SharePop finds receivers with `avahi-browse`, connects, and plays the phone's part of the handshake.
+
+To run the tests (a simulated phone sends files to a real SharePop server, and SharePop sends to itself):
 
 ```bash
 python3 tests/test_protocol.py
@@ -106,7 +117,6 @@ python3 tests/test_protocol.py
 
 ### Limitations
 
-- Receive only. Sending from Linux to a phone isn't supported yet.
 - Wi-Fi only. Quick Share's Bluetooth and Wi-Fi Direct modes are not supported, so both devices need to be on the same network.
 - Apps (APK sharing) are declined. Files, links, text and Wi-Fi networks work.
 - iPhones can't use Quick Share. For those, try [LocalSend](https://localsend.org).

@@ -72,7 +72,17 @@ mkdir -p "$BIN" "$AUTOSTART" "$APPS" "$ICONS"
 install -m 755 src/sharepop "$BIN/"
 install -m 644 data/sharepop.svg "$ICONS/"
 sed "s|^Exec=.*|Exec=$BIN/sharepop --foreground|" data/sharepop-autostart.desktop > "$AUTOSTART/sharepop.desktop"
-sed "s|^Exec=.*|Exec=$BIN/sharepop|" data/sharepop.desktop > "$APPS/sharepop.desktop"
+sed "s|^Exec=sharepop|Exec=$BIN/sharepop|" data/sharepop.desktop > "$APPS/sharepop.desktop"
+# Right-click > Send to phone, in Nemo (Cinnamon) and Nautilus (GNOME)
+NEMO="${XDG_DATA_HOME:-$HOME/.local/share}/nemo/actions"
+mkdir -p "$NEMO"
+sed "s|^Exec=sharepop|Exec=$BIN/sharepop|" data/sharepop.nemo_action > "$NEMO/sharepop.nemo_action"
+if command -v nautilus >/dev/null 2>&1; then
+  NAUT="${XDG_DATA_HOME:-$HOME/.local/share}/nautilus/scripts"
+  mkdir -p "$NAUT"
+  sed "s|exec sharepop|exec $BIN/sharepop|" data/sharepop-nautilus-script > "$NAUT/Send to phone"
+  chmod 755 "$NAUT/Send to phone"
+fi
 gtk-update-icon-cache -q "${ICONS%/scalable/apps}" 2>/dev/null || true
 
 setsid -f "$BIN/sharepop" >/dev/null 2>&1 < /dev/null || true
@@ -82,5 +92,6 @@ echo
 "$BIN/sharepop" --status || true
 echo
 echo "On your Android phone: Share > Quick Share, and pick this computer."
+echo "To send to a phone: right-click files > Send to phone, or run: sharepop --send FILE"
 echo "Phones must be on the same Wi-Fi network. If it doesn't show up, see"
 echo "'Troubleshooting' in the README (usually a firewall)."

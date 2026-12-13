@@ -7,10 +7,11 @@ ROOT="build/sharepop_${VERSION}_all"
 rm -rf "$ROOT"
 install -d "$ROOT/DEBIAN" "$ROOT/usr/bin" "$ROOT/etc/xdg/autostart" \
            "$ROOT/usr/share/applications" "$ROOT/usr/share/doc/sharepop" \
-           "$ROOT/usr/share/icons/hicolor/scalable/apps"
+           "$ROOT/usr/share/icons/hicolor/scalable/apps" "$ROOT/usr/share/nemo/actions"
 install -m 755 src/sharepop "$ROOT/usr/bin/"
 install -m 644 data/sharepop-autostart.desktop "$ROOT/etc/xdg/autostart/sharepop.desktop"
 install -m 644 data/sharepop.desktop "$ROOT/usr/share/applications/sharepop.desktop"
+install -m 644 data/sharepop.nemo_action "$ROOT/usr/share/nemo/actions/sharepop.nemo_action"
 install -m 644 data/sharepop.svg "$ROOT/usr/share/icons/hicolor/scalable/apps/sharepop.svg"
 install -m 644 LICENSE "$ROOT/usr/share/doc/sharepop/copyright"
 install -m 644 README.md "$ROOT/usr/share/doc/sharepop/README.md"
@@ -24,10 +25,11 @@ Depends: python3, python3-gi, gir1.2-gtk-3.0, python3-cryptography, avahi-daemon
 Installed-Size: $(du -sk "$ROOT/usr" | cut -f1)
 Maintainer: SharePop contributors <noreply@github.com>
 Homepage: https://github.com/srvdevil/sharepop
-Description: Receive files from Android's Quick Share on Linux
+Description: Quick Share for Linux: send and receive files with Android phones
  Makes this computer show up in the Quick Share sheet of Android phones on
  the same Wi-Fi network. Asks before accepting, shows the matching PIN, and
- saves files to Downloads. Links and text go to the clipboard.
+ saves files to Downloads. Links and text go to the clipboard. Sends files
+ to nearby phones too (right-click > Send to phone, or sharepop --send).
  Unofficial; not affiliated with Google.
 CTRL
 cat > "$ROOT/DEBIAN/postinst" <<'POST'
@@ -36,6 +38,7 @@ set -e
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q /usr/share/icons/hicolor || true
 echo "SharePop installed. Log out and back in (or run 'sharepop'), then share"
 echo "from your Android phone with Quick Share and pick this computer."
+echo "To send to a phone: right-click files > Send to phone, or: sharepop --send FILE"
 if grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf; then
   echo
   echo "Your firewall (ufw) is on. So phones can connect, run:"

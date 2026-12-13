@@ -288,6 +288,111 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(ui.asked, [])
 
 
+class SendRecorder:
+    def __init__(self):
+        self.events = []
+        self.done = threading.Event()
+        self.pins = []
+
+    def status(self, t, text):
+        self.events.append(("status", text))
+
+    def pin(self, t, pin):
+        self.pins.append(pin)
+
+    def progress(self, t, done, total):
+        self.events.append(("progress", done, total))
+
+    def sent(self, t):
+        self.events.append(("sent",))
+
+    def declined(self, t, why):
+        self.events.append(("declined", why))
+
+    def failed(self, t, message):
+        self.events.append(("failed", message))
+
+    def closed(self, t):
+        self.done.set()
+
+
+class SendTest(unittest.TestCase):
+    """This computer sends to another SharePop receiver (the same protocol a phone speaks)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.out = tempfile.mkdtemp()
+
+    def receiver(self, ui):
+        server = sp.Server("Receiver PC", 0, self.tmp, ui)
+        threading.Thread(target=server._accept_loop, daemon=True).start()
+        self.addCleanup(server.stop)
+        dev = sp.Device("k", "Receiver PC", "computer", "h", server.port)
+        dev.addresses = ["127.0.0.1"]
+        return dev
+
+    def test_send_files_and_text(self):
+        rui = HeadlessUI(accept=True)
+        dev = self.receiver(rui)
+        big = os.urandom(2 * 1024 * 1024 + 7)
+        path = os.path.join(self.out, "holiday photo.jpg")
+        with open(path, "wb") as fh:
+            fh.write(big)
+        empty = os.path.join(self.out, "empty.txt")
+        open(empty, "w").close()
+        items = [sp.OutgoingItem(path=path), sp.OutgoingItem(path=empty),
+                 sp.OutgoingItem(text="https://example.org/x")]
+        rec = SendRecorder()
+        t = sp.Outgoing(dev, items, "Laptop", rec)
+        t.start()
+        self.assertTrue(rec.done.wait(15))
+        self.assertIn(("sent",), rec.events, rec.events)
+        self.assertEqual(rui.asked[0][0], "Laptop")
+        self.assertEqual(rui.asked[0][1], rec.pins[0], "PIN must match on both sides")
+        with open(os.path.join(self.tmp, "holiday photo.jpg"), "rb") as fh:
+            self.assertEqual(fh.read(), big)
+        self.assertEqual(os.path.getsize(os.path.join(self.tmp, "empty.txt")), 0)
+        self.assertEqual(rui.result[1], [("https://example.org/x", sp.TEXT_URL)])
+
+    def test_send_declined(self):
+        dev = self.receiver(HeadlessUI(accept=False))
+        path = os.path.join(self.out, "a.bin")
+        with open(path, "wb") as fh:
+            fh.write(b"abc")
+        rec = SendRecorder()
+        sp.Outgoing(dev, [sp.OutgoingItem(path=path)], "Laptop", rec).start()
+        self.assertTrue(rec.done.wait(10))
+        self.assertEqual(rec.events[-1][0], "declined")
+        self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_unreachable(self):
+        dev = sp.Device("k", "Gone", "phone", "h", 1)
+        dev.addresses = ["127.0.0.1"]
+        rec = SendRecorder()
+        sp.Outgoing(dev, [sp.OutgoingItem(text="hi")], "Laptop", rec).start()
+        self.assertTrue(rec.done.wait(15))
+        self.assertEqual(rec.events[-1][0], "failed")
+
+    def test_browser_parses_avahi(self):
+        seen = []
+        b = sp.Browser(seen.append)
+        info = sp.b64url(sp.make_endpoint_info("Pixel 9", device_type=1))
+        b.handle_line('=;wlan0;IPv6;I0FCQ0T8n14AAA;_FC9F5ED42C8A._tcp;local;'
+                      'pixel.local;fe80::1;4242;"n=%s"' % info)
+        b.handle_line('=;wlan0;IPv4;I0FCQ0T8n14AAA;_FC9F5ED42C8A._tcp;local;'
+                      'pixel.local;192.168.1.9;4242;"n=%s"' % info)
+        d = seen[-1][0]
+        self.assertEqual((d.name, d.kind, d.port), ("Pixel 9", "phone", 4242))
+        self.assertEqual(d.addresses, ["192.168.1.9", "fe80::1%wlan0"])
+        hidden = sp.b64url(bytes([0x12]) + os.urandom(16))
+        b.handle_line('=;wlan0;IPv4;I0VGR0j8n14AAA;_FC9F5ED42C8A._tcp;local;'
+                      'x.local;192.168.1.8;4242;"n=%s"' % hidden)
+        self.assertTrue(b.devices["I0VGR0j8n14AAA"].hidden, "contacts-only device flagged")
+        b.handle_line('-;wlan0;IPv4;I0VGR0j8n14AAA;_FC9F5ED42C8A._tcp;local')
+        b.handle_line('-;wlan0;IPv4;I0FCQ0T8n14AAA;_FC9F5ED42C8A._tcp;local')
+        self.assertEqual(seen[-1], [])
+
+
 class UnitTest(unittest.TestCase):
     def test_pb_roundtrip(self):
         m = Msg(pb((1, -5), (2, "x"), (3, [1, 2]), (4, True)))

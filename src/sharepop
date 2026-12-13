@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""SharePop: receive files, links and text from Android's Quick Share on Linux.
+"""SharePop: Quick Share for Linux. Send and receive files with Android phones.
 
 Runs in the background, makes this computer show up in the Quick Share sheet of
 Android phones on the same Wi-Fi network, asks before accepting anything, and
-saves files to your Downloads folder.
+saves files to your Downloads folder. `sharepop --send FILE` sends to a phone.
 
 Not affiliated with Google. Protocol notes: https://github.com/grishka/NearDrop
 """
@@ -13,8 +13,10 @@ import base64
 import hashlib
 import hmac
 import json
+import mimetypes
 import os
 import random
+import re
 import secrets
 import shutil
 import signal
@@ -31,7 +33,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 APP = "sharepop"
 SERVICE_TYPE = "_FC9F5ED42C8A._tcp"
 DEFAULT_PORT = 46337
@@ -239,32 +241,16 @@ class IncomingFile:
         self.done = False
 
 
-class Connection(threading.Thread):
-    """Server side of a Quick Share transfer over Wi-Fi LAN."""
+class Channel:
+    """Framing, keys and the encryption layer, shared by both directions."""
 
-    def __init__(self, sock, addr, ui, download_dir):
-        super().__init__(daemon=True)
-        self.sock, self.addr, self.ui = sock, addr, ui
-        self.download_dir = download_dir
-        self.sender_name, self.sender_kind = "Unknown device", "phone"
-        self.pin = None
+    def _init_channel(self, sock):
+        self.sock = sock
         self.send_lock = threading.Lock()
         self.encrypted = False
         self.in_seq = self.out_seq = 0
         self.closed = threading.Event()
-        self.bytes_buffers = {}
-        self.files = {}          # payload_id -> IncomingFile
-        self.texts = {}          # payload_id -> (title, type)
-        self.wifi = {}           # payload_id -> ssid
-        self.received_texts = []
-        self.received_wifi = []
-        self.pending = set()     # payload ids still expected after accepting
-        self.accepted = False
-        self.decided = False
-        self.finished = False
-        self.total_bytes = 0
-        self.received_bytes = 0
-        self.cancelled_by_user = False
+        self.pin = None
 
     # ---- framing ----
     def _recv_exact(self, n):
@@ -285,6 +271,20 @@ class Connection(threading.Thread):
     def send_frame(self, data):
         with self.send_lock:
             self.sock.sendall(struct.pack(">I", len(data)) + data)
+
+    def derive_keys(self, shared, client_init_raw, server_init_raw, is_client):
+        dhs = hashlib.sha256(shared).digest()
+        transcript = client_init_raw + server_init_raw
+        auth = hkdf(dhs, b"UKEY2 v1 auth", transcript)
+        next_secret = hkdf(dhs, b"UKEY2 v1 next", transcript)
+        d2d_client = hkdf(next_secret, D2D_SALT, b"client")
+        d2d_server = hkdf(next_secret, D2D_SALT, b"server")
+        mine, theirs = (d2d_client, d2d_server) if is_client else (d2d_server, d2d_client)
+        self.enc_key = hkdf(mine, SECUREMESSAGE_SALT, b"ENC:2")
+        self.send_hmac = hkdf(mine, SECUREMESSAGE_SALT, b"SIG:1")
+        self.dec_key = hkdf(theirs, SECUREMESSAGE_SALT, b"ENC:2")
+        self.recv_hmac = hkdf(theirs, SECUREMESSAGE_SALT, b"SIG:1")
+        self.pin = pin_from_auth(auth)
 
     # ---- encryption layer ----
     def send_secure(self, offline):
@@ -320,20 +320,55 @@ class Connection(threading.Thread):
         self.in_seq = seq
         return d2d.bytes(1)
 
+    def send_bytes_payload(self, pid, data):
+        header = pb((1, pid), (2, BYTES), (3, len(data)), (4, False))
+        self.send_secure(offline_frame(PAYLOAD_TRANSFER, 4, pb(
+            (1, DATA), (2, header), (3, pb((1, 0), (2, 0), (3, data))))))
+        self.send_secure(offline_frame(PAYLOAD_TRANSFER, 4, pb(
+            (1, DATA), (2, header), (3, pb((1, LAST_CHUNK), (2, len(data)))))))
+
     def send_sharing(self, ftype, field=None, body=b""):
-        frame = sharing_frame(ftype, field, body)
-        pid = random.randint(1, (1 << 62))
-        header = pb((1, pid), (2, BYTES), (3, len(frame)), (4, False))
-        self.send_secure(offline_frame(PAYLOAD_TRANSFER, 4, pb(
-            (1, DATA), (2, header), (3, pb((1, 0), (2, 0), (3, frame))))))
-        self.send_secure(offline_frame(PAYLOAD_TRANSFER, 4, pb(
-            (1, DATA), (2, header), (3, pb((1, LAST_CHUNK), (2, len(frame)))))))
+        self.send_bytes_payload(random.randint(1, (1 << 62)), sharing_frame(ftype, field, body))
 
     def send_disconnect(self):
         try:
             self.send_secure(offline_frame(DISCONNECTION, 7, b""))
         except OSError:
             pass
+
+    def start_keep_alive(self):
+        threading.Thread(target=self._keep_alive, daemon=True).start()
+
+    def _keep_alive(self):
+        while not self.closed.wait(KEEP_ALIVE_SECONDS):
+            try:
+                self.send_secure(offline_frame(KEEP_ALIVE, 6, pb((1, False))))
+            except OSError:
+                return
+
+
+class Connection(Channel, threading.Thread):
+    """Server side of a Quick Share transfer: a phone sends to this computer."""
+
+    def __init__(self, sock, addr, ui, download_dir):
+        threading.Thread.__init__(self, daemon=True)
+        self._init_channel(sock)
+        self.addr, self.ui = addr, ui
+        self.download_dir = download_dir
+        self.sender_name, self.sender_kind = "Unknown device", "phone"
+        self.bytes_buffers = {}
+        self.files = {}          # payload_id -> IncomingFile
+        self.texts = {}          # payload_id -> (title, type)
+        self.wifi = {}           # payload_id -> ssid
+        self.received_texts = []
+        self.received_wifi = []
+        self.pending = set()     # payload ids still expected after accepting
+        self.accepted = False
+        self.decided = False
+        self.finished = False
+        self.total_bytes = 0
+        self.received_bytes = 0
+        self.cancelled_by_user = False
 
     # ---- handshake ----
     def handshake(self):
@@ -382,17 +417,7 @@ class Connection(threading.Thread):
         peer_key = ec.EllipticCurvePublicNumbers(px, py, ec.SECP256R1()).public_key()
         shared = key.exchange(ec.ECDH(), peer_key)
 
-        dhs = hashlib.sha256(shared).digest()
-        transcript = client_init_raw + server_init_raw
-        auth = hkdf(dhs, b"UKEY2 v1 auth", transcript)
-        next_secret = hkdf(dhs, b"UKEY2 v1 next", transcript)
-        d2d_client = hkdf(next_secret, D2D_SALT, b"client")
-        d2d_server = hkdf(next_secret, D2D_SALT, b"server")
-        self.dec_key = hkdf(d2d_client, SECUREMESSAGE_SALT, b"ENC:2")
-        self.recv_hmac = hkdf(d2d_client, SECUREMESSAGE_SALT, b"SIG:1")
-        self.enc_key = hkdf(d2d_server, SECUREMESSAGE_SALT, b"ENC:2")
-        self.send_hmac = hkdf(d2d_server, SECUREMESSAGE_SALT, b"SIG:1")
-        self.pin = pin_from_auth(auth)
+        self.derive_keys(shared, client_init_raw, server_init_raw, is_client=False)
 
         # Plain-text connection responses, then everything is encrypted.
         resp = Msg(self.recv_frame()).msg(2)
@@ -401,16 +426,9 @@ class Connection(threading.Thread):
         self.send_frame(offline_frame(CONNECTION_RESPONSE, 3, pb(
             (1, 0), (3, 1), (4, pb((1, 100))))))  # status OK, ACCEPT, OS LINUX
         self.encrypted = True
-        threading.Thread(target=self._keep_alive, daemon=True).start()
+        self.start_keep_alive()
         self.send_sharing(PAIRED_KEY_ENCRYPTION, 4, pb(
             (1, os.urandom(72)), (2, os.urandom(6))))
-
-    def _keep_alive(self):
-        while not self.closed.wait(KEEP_ALIVE_SECONDS):
-            try:
-                self.send_secure(offline_frame(KEEP_ALIVE, 6, pb((1, False))))
-            except OSError:
-                return
 
     # ---- main loop ----
     def run(self):
@@ -686,6 +704,395 @@ class Server:
 
 
 # --------------------------------------------------------------------------
+# Sending from this computer: discovery, wake-up beacon, outgoing transfer
+# --------------------------------------------------------------------------
+
+FILE_KINDS = {"image": 1, "video": 2, "audio": 4}  # FileMetadata.Type
+TEXT_PLAIN = 1
+
+
+class Device:
+    def __init__(self, key, name, kind, host, port):
+        self.key, self.name, self.kind, self.host, self.port = key, name, kind, host, port
+        self.addresses = []
+        self.hidden = False
+
+
+def _avahi_unescape(s):
+    return re.sub(r"\\(\d{3})", lambda m: chr(int(m.group(1))), s)
+
+
+class Browser:
+    """Finds Quick Share receivers on the network with avahi-browse.
+
+    on_change(devices) is called from a background thread with the current list.
+    """
+
+    def __init__(self, on_change):
+        self.on_change = on_change
+        self.devices = {}
+        self.proc = None
+        self.own_host = (socket.gethostname() + ".local").lower()
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+
+    def _run(self):
+        try:
+            self.proc = subprocess.Popen(["avahi-browse", "-rpk", SERVICE_TYPE],
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                         text=True)
+        except FileNotFoundError:
+            log("avahi-browse not found")
+            return
+        for line in self.proc.stdout:
+            self.handle_line(line.rstrip("\n"))
+
+    def handle_line(self, line):
+        parts = line.split(";")
+        if len(parts) < 6:
+            return
+        key = _avahi_unescape(parts[3])
+        if parts[0] == "-":
+            if self.devices.pop(key, None):
+                self.on_change(list(self.devices.values()))
+            return
+        if parts[0] != "=" or len(parts) < 10:
+            return
+        iface, host, addr, port = parts[1], parts[6], parts[7], parts[8]
+        if host.lower() == self.own_host:
+            return
+        txt = dict(t.split("=", 1) for t in re.findall(r'"((?:[^"\\]|\\.)*)"', parts[9])
+                   if "=" in t)
+        try:
+            info = base64.urlsafe_b64decode(txt.get("n", "") + "==")
+        except ValueError:
+            return
+        name, kind = parse_endpoint_info(info)
+        hidden = name == "Unknown device"  # contacts-only: no name is published
+        if hidden:
+            name = "Android %s" % kind
+        dev = self.devices.get(key)
+        if dev is None:
+            dev = self.devices[key] = Device(key, name, kind, host, int(port))
+            dev.hidden = hidden
+        if addr.startswith("fe80:"):
+            addr = "%s%%%s" % (addr, iface)
+        if addr not in dev.addresses:
+            # Prefer IPv4: it is what home routers and firewalls handle best.
+            if ":" in addr:
+                dev.addresses.append(addr)
+            else:
+                dev.addresses.insert(0, addr)
+        self.on_change(list(self.devices.values()))
+
+
+class WakeBeacon:
+    """Bluetooth LE broadcast that makes nearby Android phones show themselves.
+
+    Same signal a phone sends when its share sheet opens. Best effort: if there is
+    no Bluetooth, discovery still works for phones that are already visible.
+    """
+
+    PATH = "/io/github/sharepop/wake"
+    XML = ('<node><interface name="org.bluez.LEAdvertisement1"><method name="Release"/>'
+           '<property name="Type" type="s" access="read"/>'
+           '<property name="ServiceData" type="a{sv}" access="read"/>'
+           '</interface></node>')
+
+    def __init__(self):
+        self.bus = self.reg = self.adapter = None
+
+    def start(self):
+        try:
+            from gi.repository import Gio, GLib
+            self.GLib = GLib
+            self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+            objs = self.bus.call_sync("org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
+                                      "GetManagedObjects", None, None, 0, 3000, None)
+            for path, ifaces in objs.unpack()[0].items():
+                if "org.bluez.LEAdvertisingManager1" in ifaces and \
+                        ifaces.get("org.bluez.Adapter1", {}).get("Powered"):
+                    self.adapter = path
+                    break
+            if not self.adapter:
+                log("no powered Bluetooth adapter; skipping wake beacon")
+                return
+            data = bytes.fromhex("fc128e0142000000000000000000") + os.urandom(10)
+            props = {"Type": GLib.Variant("s", "broadcast"),
+                     "ServiceData": GLib.Variant("a{sv}", {"fe2c": GLib.Variant("ay", data)})}
+            iface = Gio.DBusNodeInfo.new_for_xml(self.XML).interfaces[0]
+            self.reg = self.bus.register_object(
+                self.PATH, iface, lambda *a: a[-1].return_value(None),
+                lambda c, s, p, i, prop: props.get(prop), None)
+            self.bus.call(
+                "org.bluez", self.adapter, "org.bluez.LEAdvertisingManager1",
+                "RegisterAdvertisement", GLib.Variant("(oa{sv})", (self.PATH, {})),
+                None, 0, -1, None, self._registered)
+        except Exception as e:
+            log("wake beacon unavailable:", e)
+
+    def _registered(self, bus, res):
+        try:
+            bus.call_finish(res)
+            log("wake beacon on", self.adapter)
+        except Exception as e:
+            log("wake beacon refused:", e)
+
+    def stop(self):
+        if not self.reg:
+            return
+        try:
+            self.bus.call_sync("org.bluez", self.adapter, "org.bluez.LEAdvertisingManager1",
+                               "UnregisterAdvertisement", self.GLib.Variant("(o)", (self.PATH,)),
+                               None, 0, 2000, None)
+        except Exception:
+            pass
+        self.bus.unregister_object(self.reg)
+        self.reg = None
+
+
+class OutgoingItem:
+    def __init__(self, path=None, text=None):
+        self.path, self.text = path, text
+        self.payload_id = random.randint(1, (1 << 62))
+        if path:
+            self.name = os.path.basename(path)
+            self.size = os.path.getsize(path)
+            self.mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        else:
+            self.data = text.encode("utf-8")
+            self.size = len(self.data)
+
+
+class Outgoing(Channel, threading.Thread):
+    """Client side of a Quick Share transfer: this computer sends to a phone.
+
+    The ui object gets: status(t, text), pin(t, pin), progress(t, done, total),
+    sent(t), declined(t, why), failed(t, message), closed(t).
+    """
+
+    CHUNK = 512 * 1024
+
+    def __init__(self, device, items, my_name, ui):
+        threading.Thread.__init__(self, daemon=True)
+        self._init_channel(None)
+        self.device, self.items, self.my_name, self.ui = device, items, my_name, ui
+        self.cancelled = False
+        self.remote_gone = None
+        self.accepted = False
+        self.done = False
+        self.total_bytes = sum(i.size for i in items if i.path)
+        self.sent_bytes = 0
+
+    def connect(self):
+        last = None
+        for addr in self.device.addresses:
+            try:
+                return socket.create_connection((addr, self.device.port), timeout=10)
+            except OSError as e:
+                log("could not connect to", addr, e)
+                last = e
+        raise TransferError("Could not reach %s (%s)." % (self.device.name, last))
+
+    def handshake(self):
+        endpoint_id = "".join(random.choice(string.ascii_uppercase + string.digits)
+                              for _ in range(4))
+        info = make_endpoint_info(self.my_name)
+        self.send_frame(offline_frame(CONNECTION_REQUEST, 2, pb(
+            (1, endpoint_id), (2, self.my_name), (5, [5]), (6, info))))  # medium WIFI_LAN
+
+        key = ec.generate_private_key(ec.SECP256R1())
+        nums = key.public_key().public_numbers()
+        generic_pub = pb((1, 1), (2, pb((1, java_bigint_bytes(nums.x)),
+                                        (2, java_bigint_bytes(nums.y)))))
+        client_finish_raw = pb((1, 4), (2, pb((1, generic_pub))))
+        commitment = hashlib.sha512(client_finish_raw).digest()
+        client_init_raw = pb((1, 2), (2, pb(
+            (1, 1), (2, os.urandom(32)), (3, pb((1, 100), (2, commitment))),
+            (4, "AES_256_CBC-HMAC_SHA256"))))
+        self.send_frame(client_init_raw)
+
+        server_init_raw = self.recv_frame()
+        um = Msg(server_init_raw)
+        if um.int(1) == 1:  # ALERT
+            raise TransferError("%s refused the connection." % self.device.name)
+        si = Msg(um.bytes(2))
+        if um.int(1) != 3 or si.int(3) != 100:
+            raise TransferError("unexpected answer from %s" % self.device.name)
+        peer = Msg(si.bytes(4)).msg(2)
+        peer_key = ec.EllipticCurvePublicNumbers(
+            int.from_bytes(peer.bytes(1), "big"), int.from_bytes(peer.bytes(2), "big"),
+            ec.SECP256R1()).public_key()
+        self.send_frame(client_finish_raw)
+        self.derive_keys(key.exchange(ec.ECDH(), peer_key), client_init_raw,
+                         server_init_raw, is_client=True)
+
+        self.send_frame(offline_frame(CONNECTION_RESPONSE, 3, pb(
+            (1, 0), (3, 1), (4, pb((1, 100))))))  # status OK, ACCEPT, OS LINUX
+        resp = Msg(self.recv_frame()).msg(2)
+        if resp.int(1) != CONNECTION_RESPONSE or resp.msg(3).int(3) != 1:
+            raise TransferError("%s did not accept the connection." % self.device.name)
+        self.encrypted = True
+        self.start_keep_alive()
+
+    def next_sharing_frame(self):
+        """Read until the next sharing frame (V1Frame); answer keep-alives on the way."""
+        buffers = {}
+        while True:
+            v1 = Msg(self.recv_secure()).msg(2)
+            ftype = v1.int(1)
+            if ftype == KEEP_ALIVE:
+                if not v1.msg(6).int(1):
+                    self.send_secure(offline_frame(KEEP_ALIVE, 6, pb((1, True))))
+            elif ftype == DISCONNECTION:
+                raise ConnectionError("disconnected")
+            elif ftype == PAYLOAD_TRANSFER:
+                frame = v1.msg(4)
+                if frame.int(1) == CONTROL:
+                    raise TransferError("%s cancelled the transfer." % self.device.name)
+                header, chunk = frame.msg(2), frame.msg(3)
+                if header.int(2) != BYTES:
+                    continue
+                buf = buffers.setdefault(header.int(1), bytearray())
+                body, off = chunk.bytes(3), chunk.int(2)
+                if off + len(body) > MAX_FRAME:
+                    raise TransferError("message too large")
+                buf[off:off + len(body)] = body
+                if chunk.int(1) & LAST_CHUNK:
+                    return Msg(bytes(buffers.pop(header.int(1)))).msg(2)
+
+    def introduction(self):
+        files, texts = [], []
+        for it in self.items:
+            if it.path:
+                kind = FILE_KINDS.get(it.mime.split("/")[0], 0)
+                files.append(pb((1, it.name), (2, kind), (3, it.payload_id), (4, it.size),
+                                (5, it.mime), (6, random.randint(1, 1 << 62))))
+            else:
+                ttype = TEXT_URL if re.match(r"^https?://\S+$", it.text.strip()) else TEXT_PLAIN
+                title = it.text.strip().splitlines()[0][:60] if it.text.strip() else "Text"
+                texts.append(pb((2, title), (3, ttype), (4, it.payload_id), (5, it.size),
+                                (6, random.randint(1, 1 << 62))))
+        return pb((1, files), (2, texts))
+
+    def run(self):
+        try:
+            self.ui.status(self, "Connecting to %s…" % self.device.name)
+            self.sock = self.connect()
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.handshake()
+            self.ui.pin(self, self.pin)
+
+            self.send_sharing(PAIRED_KEY_ENCRYPTION, 4, pb(
+                (1, os.urandom(72)), (2, os.urandom(6))))
+            v1 = self.next_sharing_frame()
+            if v1.int(1) != PAIRED_KEY_ENCRYPTION:
+                raise TransferError("unexpected reply from %s" % self.device.name)
+            self.send_sharing(PAIRED_KEY_RESULT, 5, pb((1, 3)))  # UNABLE
+            v1 = self.next_sharing_frame()
+            if v1.int(1) != PAIRED_KEY_RESULT:
+                raise TransferError("unexpected reply from %s" % self.device.name)
+
+            self.send_sharing(INTRODUCTION, 2, self.introduction())
+            self.ui.status(self, "Waiting for %s to accept…" % self.device.name)
+            self.sock.settimeout(None)  # the person may take a while
+            while True:
+                v1 = self.next_sharing_frame()
+                if v1.int(1) == RESPONSE:
+                    break
+                if v1.int(1) == CANCEL:
+                    raise TransferError("%s cancelled." % self.device.name)
+            status = v1.msg(3).int(1)
+            if status != ACCEPT:
+                why = {REJECT: "declined", NOT_ENOUGH_SPACE: "doesn't have enough space",
+                       UNSUPPORTED: "can't receive this"}.get(status, "declined")
+                self.ui.declined(self, "%s %s." % (self.device.name, why))
+                return
+            self.accepted = True
+            self.sock.settimeout(60)
+            threading.Thread(target=self._watch, daemon=True).start()
+            self.send_payloads()
+            self.done = True
+            # Give the phone a moment to finish writing and hang up itself.
+            self.closed.wait(5)
+            self.ui.sent(self)
+        except Exception as e:
+            log("send ended:", repr(e))
+            if not self.cancelled:
+                msg = str(e) if isinstance(e, TransferError) else \
+                    (self.remote_gone or "The connection to %s was lost." % self.device.name)
+                self.ui.failed(self, msg)
+        finally:
+            self.closed.set()
+            if self.sock:
+                self.send_disconnect()
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+            self.ui.closed(self)
+
+    def _watch(self):
+        """Reads what the phone says while we send: cancel, hang up, keep-alives."""
+        try:
+            while True:
+                self.next_sharing_frame()  # CANCEL or anything else
+                if not self.done:
+                    self.remote_gone = "%s cancelled the transfer." % self.device.name
+                    break
+        except Exception as e:
+            if not self.done:
+                self.remote_gone = str(e) if isinstance(e, TransferError) else \
+                    "%s stopped receiving." % self.device.name
+        self.closed.set()
+
+    def _check(self):
+        if self.cancelled:
+            raise TransferError("cancelled")
+        if self.remote_gone:
+            raise TransferError(self.remote_gone)
+
+    def send_payloads(self):
+        for it in self.items:
+            self._check()
+            if not it.path:
+                self.send_bytes_payload(it.payload_id, it.data)
+                continue
+            header = pb((1, it.payload_id), (2, FILE), (3, it.size), (4, False), (5, it.name))
+            with open(it.path, "rb") as fh:
+                off = 0
+                while True:
+                    self._check()
+                    data = fh.read(self.CHUNK)
+                    if not data:
+                        break
+                    self.send_secure(offline_frame(PAYLOAD_TRANSFER, 4, pb(
+                        (1, DATA), (2, header), (3, pb((1, 0), (2, off), (3, data))))))
+                    off += len(data)
+                    self.sent_bytes += len(data)
+                    self.ui.progress(self, self.sent_bytes, self.total_bytes)
+            self.send_secure(offline_frame(PAYLOAD_TRANSFER, 4, pb(
+                (1, DATA), (2, header), (3, pb((1, LAST_CHUNK), (2, off))))))
+
+    def cancel(self):
+        self.cancelled = True
+        try:
+            if self.encrypted:
+                self.send_sharing(CANCEL)
+        except OSError:
+            pass
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except (OSError, AttributeError):
+            pass
+
+
+# --------------------------------------------------------------------------
 # GTK user interface
 # --------------------------------------------------------------------------
 
@@ -939,6 +1346,226 @@ class GtkUI:
                    [("connect", "Connect")], icon="network-wireless", on_action=connect)
 
 
+class SendWindow:
+    """Pick a nearby device and send files or text to it."""
+
+    def __init__(self, items, my_name):
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import GLib, Gtk, Pango
+        self.Gtk, self.GLib, self.Pango = Gtk, GLib, Pango
+        self.items, self.my_name = items, my_name
+        self.transfer = None
+        self.rows = {}
+        self.beacon = WakeBeacon()
+        self.browser = Browser(lambda devs: GLib.idle_add(self._update_devices, devs))
+
+    def _idle(self, fn, *a):
+        self.GLib.idle_add(lambda: (fn(*a), False)[1])
+
+    def what(self):
+        files = [i for i in self.items if i.path]
+        if files:
+            n = "1 file" if len(files) == 1 else "%d files" % len(files)
+            return "%s · %s" % (n, human_size(sum(i.size for i in files)))
+        return "a link" if re.match(r"^https?://\S+$", self.items[0].text.strip()) else "text"
+
+    def run(self):
+        Gtk = self.Gtk
+        win = self.win = Gtk.Window(title="Send with SharePop")
+        win.set_default_size(400, 380)
+        win.set_position(Gtk.WindowPosition.CENTER)
+        win.set_icon_name("sharepop")
+        win.connect("delete-event", self._on_close)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        outer.set_border_width(18)
+        win.add(outer)
+        title = Gtk.Label(xalign=0)
+        title.set_markup("<b><big>Send %s</big></b>" % self.GLib.markup_escape_text(self.what()))
+        outer.pack_start(title, False, False, 0)
+        names = [i.name if i.path else i.text.strip().splitlines()[0] for i in self.items]
+        shown = names[:4] + (["and %d more" % (len(names) - 4)] if len(names) > 4 else [])
+        lst = Gtk.Label(label="\n".join("•  " + n for n in shown), xalign=0)
+        lst.set_ellipsize(self.Pango.EllipsizeMode.MIDDLE)
+        lst.set_max_width_chars(48)
+        lst.get_style_context().add_class("dim-label")
+        outer.pack_start(lst, False, False, 0)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        outer.pack_start(self.stack, True, True, 0)
+
+        # Page 1: nearby devices
+        pick = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        hint_row = Gtk.Box(spacing=8)
+        spinner = Gtk.Spinner()
+        spinner.start()
+        hint_row.pack_start(spinner, False, False, 0)
+        hint_row.pack_start(Gtk.Label(label="Looking for nearby devices…", xalign=0),
+                            False, False, 0)
+        pick.pack_start(hint_row, False, False, 0)
+        frame = Gtk.Frame()
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.listbox.set_activate_on_single_click(True)
+        self.listbox.connect("row-activated", self._on_pick)
+        placeholder = Gtk.Label(
+            label="On the phone, swipe down and open Quick Share\n"
+                  "(or keep its screen on and unlocked). It should\n"
+                  "appear here within a few seconds.")
+        placeholder.set_justify(Gtk.Justification.CENTER)
+        placeholder.get_style_context().add_class("dim-label")
+        placeholder.set_margin_top(24)
+        placeholder.set_margin_bottom(24)
+        placeholder.show()
+        self.listbox.set_placeholder(placeholder)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.add(self.listbox)
+        frame.add(scroller)
+        pick.pack_start(frame, True, True, 0)
+        self.stack.add_named(pick, "pick")
+
+        # Page 2: sending
+        sending = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.to_label = Gtk.Label(xalign=0)
+        self.status_label = Gtk.Label(xalign=0)
+        self.status_label.set_line_wrap(True)
+        self.pin_label = Gtk.Label(xalign=0)
+        self.bar = Gtk.ProgressBar()
+        self.bar.set_no_show_all(True)
+        for w in (self.to_label, self.status_label, self.pin_label, self.bar):
+            sending.pack_start(w, False, False, 0)
+        self.stack.add_named(sending, "sending")
+
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        self.back = Gtk.Button(label="Choose another device")
+        self.back.set_no_show_all(True)
+        self.back.connect("clicked", self._on_back)
+        self.cancel = Gtk.Button(label="Cancel")
+        self.cancel.connect("clicked", self._on_close)
+        buttons.pack_start(self.back, False, False, 0)
+        buttons.pack_start(self.cancel, False, False, 0)
+        outer.pack_start(buttons, False, False, 0)
+
+        win.show_all()
+        self.stack.set_visible_child_name("pick")
+        self.beacon.start()
+        self.browser.start()
+        self.Gtk.main()
+
+    # ---- device list ----
+    def _update_devices(self, devices):
+        keys = {d.key for d in devices}
+        for key in list(self.rows):
+            if key not in keys:
+                self.listbox.remove(self.rows.pop(key))
+        for d in sorted(devices, key=lambda d: (d.hidden, d.name.lower())):
+            if d.key in self.rows:
+                continue
+            row = self.Gtk.ListBoxRow()
+            row.device = d
+            box = self.Gtk.Box(spacing=12)
+            box.set_border_width(10)
+            icon = {"tablet": "tablet", "computer": "computer"}.get(d.kind, "phone")
+            box.pack_start(self.Gtk.Image.new_from_icon_name(icon, self.Gtk.IconSize.DND),
+                           False, False, 0)
+            text = self.Gtk.Box(orientation=self.Gtk.Orientation.VERTICAL, spacing=2)
+            label = self.Gtk.Label(label=d.name, xalign=0)
+            label.set_ellipsize(self.Pango.EllipsizeMode.END)
+            text.pack_start(label, False, False, 0)
+            if d.hidden:
+                sub = self.Gtk.Label(xalign=0)
+                sub.set_markup("<small>Visible to its contacts only. On the phone, set Quick "
+                               "Share to\n<b>Everyone</b> and it will show its name here.</small>")
+                sub.get_style_context().add_class("dim-label")
+                text.pack_start(sub, False, False, 0)
+            box.pack_start(text, True, True, 0)
+            row.add(box)
+            row.show_all()
+            self.listbox.add(row)
+            self.rows[d.key] = row
+        return False
+
+    def _on_pick(self, _lb, row):
+        if self.transfer:
+            return
+        d = row.device
+        self.to_label.set_markup("To <b>%s</b>" % self.GLib.markup_escape_text(d.name))
+        self.status_label.set_text("Connecting…")
+        self.pin_label.set_text("")
+        self.bar.hide()
+        self.back.hide()
+        self.cancel.set_label("Cancel")
+        self.stack.set_visible_child_name("sending")
+        self.transfer = Outgoing(d, self.items, self.my_name, self)
+        self.transfer.start()
+
+    def _on_back(self, *_):
+        self.transfer = None
+        self.back.hide()
+        self.cancel.set_label("Cancel")
+        self.stack.set_visible_child_name("pick")
+
+    def _on_close(self, *_):
+        t = self.transfer
+        if t and not t.closed.is_set():
+            th = threading.Thread(target=t.cancel, daemon=True)
+            th.start()
+            th.join(2)
+        self.quit()
+        return True
+
+    def quit(self):
+        self.browser.stop()
+        self.beacon.stop()
+        self.Gtk.main_quit()
+
+    # ---- callbacks from the transfer thread ----
+    def status(self, t, text):
+        self._idle(self._set_status, t, text)
+
+    def _set_status(self, t, text):
+        if t is self.transfer:
+            self.status_label.set_text(text)
+
+    def pin(self, t, pin):
+        self._idle(lambda: t is self.transfer and self.pin_label.set_markup(
+            "PIN <b>%s</b>  <small>· check it matches the other device</small>" % pin))
+
+    def progress(self, t, done, total):
+        def upd():
+            if t is self.transfer:
+                self.bar.show()
+                self.bar.set_fraction(done / total if total else 1.0)
+                self.status_label.set_text("Sending… %s of %s" % (human_size(done), human_size(total)))
+        self._idle(upd)
+
+    def sent(self, t):
+        notify("Sent to %s" % t.device.name, self.what().capitalize(), icon="sharepop")
+        self._idle(self.quit)
+
+    def declined(self, t, why):
+        self._idle(self._problem, t, why)
+
+    def failed(self, t, message):
+        self._idle(self._problem, t, message)
+
+    def _problem(self, t, message):
+        if t is not self.transfer:
+            return
+        self.bar.hide()
+        self.pin_label.set_text("")
+        self.status_label.set_text(message)
+        self.back.show()
+        self.cancel.set_label("Close")
+        self.transfer = None
+
+    def closed(self, t):
+        pass
+
+
 def short_path(p):
     home = os.path.expanduser("~")
     return "~" + p[len(home):] if p.startswith(home) else p
@@ -1024,15 +1651,62 @@ def start_detached():
                      start_new_session=True)
 
 
+def choose_files():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+    dlg = Gtk.FileChooserDialog(title="Choose files to send", action=Gtk.FileChooserAction.OPEN)
+    dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Next", Gtk.ResponseType.OK)
+    dlg.set_select_multiple(True)
+    dlg.set_icon_name("sharepop")
+    paths = dlg.get_filenames() if dlg.run() == Gtk.ResponseType.OK else []
+    dlg.destroy()
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+    return paths
+
+
+def send_main(paths, text, cfg):
+    items = []
+    if not paths and text is None:
+        paths = choose_files()
+        if not paths:
+            return
+    for p in paths:
+        if p.startswith("file://"):
+            from urllib.parse import unquote, urlparse
+            p = unquote(urlparse(p).path)
+        if os.path.isdir(p):
+            print("Skipping folder %s (only files can be sent)" % p, file=sys.stderr)
+            continue
+        if not os.path.isfile(p):
+            print("No such file: %s" % p, file=sys.stderr)
+            sys.exit(1)
+        items.append(OutgoingItem(path=p))
+    if text is not None:
+        if not text.strip():
+            print("Nothing to send: the text is empty.", file=sys.stderr)
+            sys.exit(1)
+        items.append(OutgoingItem(text=text))
+    if not items:
+        notify("Nothing to send", "SharePop can send files, but not folders.",
+               icon="dialog-warning")
+        sys.exit(1)
+    SendWindow(items, cfg["name"] or default_name()).run()
+
+
 def main():
     ap = argparse.ArgumentParser(
         prog="sharepop",
-        description="Receive files from Android's Quick Share. Run without options "
-                    "to start (or check on) the background receiver.")
+        description="Quick Share for Linux. Run without options to start (or check "
+                    "on) the background receiver; use --send to send files to a phone.")
     ap.add_argument("--name", help="name phones see for this computer (saved)")
     ap.add_argument("--folder", help="where received files go (saved)")
     ap.add_argument("--port", type=int, help="TCP port to listen on (saved, default %d)"
                     % DEFAULT_PORT)
+    ap.add_argument("--send", nargs="*", metavar="FILE",
+                    help="send files to a nearby phone (opens a file chooser if none given)")
+    ap.add_argument("--text", help="send a piece of text or a link to a nearby phone")
     ap.add_argument("--quit", action="store_true", help="stop the background receiver")
     ap.add_argument("--status", action="store_true", help="say whether it is running")
     ap.add_argument("--foreground", action="store_true",
@@ -1041,6 +1715,10 @@ def main():
     args = ap.parse_args()
 
     cfg = load_config()
+
+    if args.send is not None or args.text is not None:
+        return send_main(args.send or [], args.text, cfg)
+
     pid = running_pid()
 
     if args.quit:

@@ -1,10 +1,15 @@
 [Desktop Entry]
 Type=Application
 Name=SharePop
-GenericName=Quick Share Receiver
-Comment=Receive files from Android phones with Quick Share
+GenericName=Quick Share for Linux
+Comment=Send and receive files with Android phones over Quick Share
 Exec=sharepop
 Icon=sharepop
 Terminal=false
 Categories=Network;FileTransfer;Utility;
-Keywords=quick share;nearby share;android;phone;receive;airdrop;files;
+Keywords=quick share;nearby share;android;phone;receive;send;airdrop;files;
+Actions=Send;
+
+[Desktop Action Send]
+Name=Send files to a phone
+Exec=sharepop --send

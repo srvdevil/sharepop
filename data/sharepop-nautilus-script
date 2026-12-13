@@ -1,0 +1,5 @@
+#!/bin/sh
+# Nautilus: right-click > Scripts > Send to phone
+IFS='
+'
+exec sharepop --send $NAUTILUS_SCRIPT_SELECTED_FILE_PATHS
