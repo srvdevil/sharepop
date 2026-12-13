@@ -40,11 +40,38 @@ if [ "${1:-}" != "--no-deps" ]; then
   fi
 fi
 
+# Phones connect in on SharePop's TCP port (over IPv4 or IPv6) and find it with mDNS.
+offer_firewall() {
+  local port answer
+  port="$(python3 -c 'import json,os
+p=os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),"sharepop","config.json")
+print(json.load(open(p)).get("port") or 46337)' 2>/dev/null || echo 46337)"
+  if command -v ufw >/dev/null && grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf; then
+    echo
+    echo "Your firewall (ufw) is on. Phones need port $port/tcp and mDNS (5353/udp) to reach SharePop."
+    read -r -p "Allow them now? [Y/n] " answer || answer=n
+    case "$answer" in
+      [nN]*) echo "Skipped. If phones can't connect, see Troubleshooting in the README." ;;
+      *) sudo ufw allow "$port/tcp" comment 'SharePop' && sudo ufw allow 5353/udp comment 'mDNS' ;;
+    esac
+  elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+    echo
+    echo "Your firewall (firewalld) is on. Phones need port $port/tcp and mDNS to reach SharePop."
+    read -r -p "Allow them now? [Y/n] " answer || answer=n
+    case "$answer" in
+      [nN]*) echo "Skipped. If phones can't connect, see Troubleshooting in the README." ;;
+      *) sudo firewall-cmd --permanent --add-port="$port/tcp" --add-service=mdns \
+           && sudo firewall-cmd --reload ;;
+    esac
+  fi
+}
+if [ -t 0 ]; then offer_firewall; fi
+
 mkdir -p "$BIN" "$AUTOSTART" "$APPS" "$ICONS"
 "$BIN/sharepop" --quit >/dev/null 2>&1 || true
 install -m 755 src/sharepop "$BIN/"
 install -m 644 data/sharepop.svg "$ICONS/"
-sed "s|^Exec=.*|Exec=$BIN/sharepop|" data/sharepop-autostart.desktop > "$AUTOSTART/sharepop.desktop"
+sed "s|^Exec=.*|Exec=$BIN/sharepop --foreground|" data/sharepop-autostart.desktop > "$AUTOSTART/sharepop.desktop"
 sed "s|^Exec=.*|Exec=$BIN/sharepop|" data/sharepop.desktop > "$APPS/sharepop.desktop"
 gtk-update-icon-cache -q "${ICONS%/scalable/apps}" 2>/dev/null || true
 

@@ -36,6 +36,11 @@ set -e
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q /usr/share/icons/hicolor || true
 echo "SharePop installed. Log out and back in (or run 'sharepop'), then share"
 echo "from your Android phone with Quick Share and pick this computer."
+if grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf; then
+  echo
+  echo "Your firewall (ufw) is on. So phones can connect, run:"
+  echo "  sudo ufw allow 46337/tcp comment SharePop && sudo ufw allow 5353/udp comment mDNS"
+fi
 POST
 chmod 755 "$ROOT/DEBIAN/postinst"
 dpkg-deb --root-owner-group --build "$ROOT" >/dev/null

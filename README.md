@@ -25,7 +25,7 @@
 Download `sharepop_<version>_all.deb` from the [Releases](../../releases) page, then:
 
 ```bash
-sudo apt install ./sharepop_1.0.0_all.deb
+sudo apt install ./sharepop_1.0.1_all.deb
 ```
 
 Log out and back in, or run `sharepop` once. It starts at login from then on.
@@ -38,7 +38,7 @@ cd sharepop
 ./install.sh
 ```
 
-This installs to `~/.local/bin`, adds a menu entry and an autostart entry, and starts SharePop right away.
+This installs to `~/.local/bin`, adds a menu entry and an autostart entry, and starts SharePop right away. If your firewall is on, it offers to open the port phones need.
 
 ## Usage
 
@@ -50,6 +50,7 @@ From a terminal:
 
 ```bash
 sharepop                      # start in the background (or say it's already on)
+SHAREPOP_DEBUG=1 sharepop     # run in this terminal and show what is happening
 sharepop --status             # is it running, what name, which folder
 sharepop --name "My Laptop"   # change the name phones see
 sharepop --folder ~/Phone     # save received files somewhere else
@@ -66,14 +67,20 @@ Settings are saved in `~/.config/sharepop/config.json`. By default, phones see y
 1. Make sure both are on the same Wi-Fi network (not a guest network, and not a network that isolates devices from each other).
 2. Run `sharepop --status` to check it is running.
 3. Check that phones can find it: `avahi-browse -rt _FC9F5ED42C8A._tcp` should list your computer.
-4. If you use a firewall, allow mDNS and SharePop's port:
+4. Set the phone's Quick Share visibility to **Everyone**.
 
-   ```bash
-   sudo ufw allow 5353/udp
-   sudo ufw allow 46337/tcp
-   ```
+**It shows up, but stays on "Connecting…" or fails.** Almost always a firewall. Linux Mint and Ubuntu often have `ufw` turned on, which blocks phones from connecting even though they can see your computer. Allow SharePop's port and mDNS:
 
-**It shows up, but the transfer fails right away.** Usually a firewall blocking port 46337 (see above). You can change the port with `sharepop --port 50000`.
+```bash
+sudo ufw allow 46337/tcp comment SharePop
+sudo ufw allow 5353/udp comment mDNS
+```
+
+These allow both IPv4 and IPv6. If you limit the rule to your home network (for example `from 192.168.0.0/24`), add a rule for your IPv6 network as well: many phones connect over IPv6, and an IPv4-only rule still blocks them. To check whether the firewall is the problem, run `sudo journalctl -k -g 'DPT=46337' --since -10min` right after a failed attempt; `[UFW BLOCK]` lines mean it is.
+
+With firewalld (Fedora): `sudo firewall-cmd --permanent --add-port=46337/tcp --add-service=mdns && sudo firewall-cmd --reload`.
+
+You can change the port with `sharepop --port 50000`.
 
 **See what is going on.** Stop it with `sharepop --quit`, then run `SHAREPOP_DEBUG=1 sharepop` in a terminal and send something.
 

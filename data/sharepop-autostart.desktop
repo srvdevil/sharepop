@@ -2,7 +2,7 @@
 Type=Application
 Name=SharePop
 Comment=Lets Android phones send files to this computer with Quick Share
-Exec=/usr/bin/sharepop
+Exec=/usr/bin/sharepop --foreground
 Icon=sharepop
 Terminal=false
 NoDisplay=true
