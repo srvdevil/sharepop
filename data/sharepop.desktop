@@ -6,7 +6,7 @@ Comment=Send and receive files with Android phones over Quick Share
 Exec=sharepop
 Icon=sharepop
 Terminal=false
-Categories=Network;FileTransfer;Utility;
+Categories=Network;FileTransfer;
 Keywords=quick share;nearby share;android;phone;receive;send;airdrop;files;
 Actions=Send;
 

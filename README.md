@@ -27,7 +27,7 @@
 Download `sharepop_<version>_all.deb` from the [Releases](../../releases) page, then:
 
 ```bash
-sudo apt install ./sharepop_1.0.1_all.deb
+sudo apt install ./sharepop_1.2.0_all.deb
 ```
 
 Log out and back in, or run `sharepop` once. It starts at login from then on.
@@ -98,7 +98,8 @@ You can change the port with `sharepop --port 50000`.
 ## Uninstall
 
 ```bash
-./uninstall.sh
+./uninstall.sh          # keeps your saved settings
+./uninstall.sh --purge  # also deletes ~/.config/sharepop
 ```
 
 For the .deb: `sudo apt remove sharepop`. Files you received stay where they are.
@@ -124,6 +125,14 @@ python3 tests/test_protocol.py
 - Transfers over Bluetooth are slow (about 50 KB/s): fine for photos, too slow for long videos. Phones on the same Wi-Fi network as the computer always use Wi-Fi at full speed. Switching a Bluetooth transfer over to Wi-Fi Direct, as Quick Share does between phones, is being worked on.
 - Apps (APK sharing) are declined. Files, links, text and Wi-Fi networks work.
 - iPhones can't use Quick Share. For those, try [LocalSend](https://localsend.org).
+
+## Part of the Linux Pop Suite
+
+Lightweight, privacy-first Linux productivity apps inspired by macOS and Windows:
+
+- **SharePop** — Quick Share for Linux (Android ↔ Linux file, link & text sharing)
+- **[PastePop](https://github.com/srvdevil/pastepop)** — `Win+V` clipboard history popup for Linux
+- **[SearchPop](https://github.com/srvdevil/searchpop)** — Mac-style `Super+Space` quick search for Linux
 
 ## License
 

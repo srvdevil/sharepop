@@ -48,5 +48,13 @@ if grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf; then
 fi
 POST
 chmod 755 "$ROOT/DEBIAN/postinst"
+cat > "$ROOT/DEBIAN/prerm" <<'PRERM'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "upgrade" ]; then
+  pkill -f "/usr/bin/sharepop --foreground" >/dev/null 2>&1 || true
+fi
+PRERM
+chmod 755 "$ROOT/DEBIAN/prerm"
 dpkg-deb --root-owner-group --build "$ROOT" >/dev/null
 echo "Built $ROOT.deb"

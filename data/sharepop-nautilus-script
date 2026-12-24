@@ -1,5 +1,14 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Nautilus: right-click > Scripts > Send to phone
-IFS='
-'
-exec sharepop --send $NAUTILUS_SCRIPT_SELECTED_FILE_PATHS
+set -euo pipefail
+
+files=()
+while IFS= read -r line; do
+  [ -n "$line" ] && files+=("$line")
+done <<< "${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}"
+
+if [ "${#files[@]}" -eq 0 ]; then
+  exit 0
+fi
+
+exec sharepop --send "${files[@]}"

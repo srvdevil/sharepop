@@ -496,8 +496,8 @@ class BluetoothFormatTest(unittest.TestCase):
         self.assertEqual(bits.hex(), "20000010020000030000")
 
     def test_advertisement_layout(self):
-        info = sp.make_endpoint_info("JARVIS")
-        mac = bytes.fromhex("e470b8fea7da")
+        info = sp.make_endpoint_info("Test PC")
+        mac = bytes.fromhex("020000000001")
         header, full = sp.ble_advertisements(b"SPB2", info, mac)
         self.assertEqual(len(header), 17)            # fits a legacy BLE advertisement
         self.assertEqual(header[0], 0x41)            # version 2, one GATT slot
@@ -534,6 +534,58 @@ class UnitTest(unittest.TestCase):
             self.assertEqual(raw[5:], b"\xfc\x9f\x5e\x00\x00")
         finally:
             s.stop()
+
+    def test_safe_filename_sanitization(self):
+        self.assertEqual(sp.safe_filename("../../evil.txt"), "evil.txt")
+        self.assertEqual(sp.safe_filename(".bashrc"), "bashrc")
+        self.assertEqual(sp.safe_filename("..."), "file")
+        self.assertEqual(sp.safe_filename("a\x00\r\nb.txt"), "ab.txt")
+        self.assertEqual(sp.safe_filename(""), "file")
+
+    def test_is_safe_http_url(self):
+        self.assertTrue(sp.is_safe_http_url("https://example.com/path?a=1"))
+        self.assertTrue(sp.is_safe_http_url("http://example.org"))
+        self.assertFalse(sp.is_safe_http_url("file:///etc/passwd"))
+        self.assertFalse(sp.is_safe_http_url("javascript:alert(1)"))
+        self.assertFalse(sp.is_safe_http_url("ftp://example.com/file"))
+        self.assertFalse(sp.is_safe_http_url("https://example.com\nfoo"))
+        self.assertFalse(sp.is_safe_http_url("not a url"))
+
+    def test_received_file_permissions_owner_only(self):
+        tmp = tempfile.mkdtemp()
+        path, fd = sp.open_unique(tmp, "secret.txt")
+        os.close(fd)
+        mode = os.stat(path).st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+
+    def test_bytes_negative_offset_rejected(self):
+        ui = HeadlessUI()
+        server = sp.Server("Test PC", 0, tempfile.mkdtemp(), ui)
+        threading.Thread(target=server._accept_loop, daemon=True).start()
+        self.addCleanup(server.stop)
+        phone = FakePhone(server.port)
+        phone.handshake()
+        phone.recv_sharing()
+        hdr = pb((1, 999), (2, sp.BYTES), (3, 4))
+        phone.send_secure(sp.offline_frame(sp.PAYLOAD_TRANSFER, 4, pb(
+            (1, 1), (2, hdr), (3, pb((1, 1), (2, -5), (3, b"test"))))))
+        self.assertTrue(ui.done.wait(10))
+        self.assertEqual(ui.asked, [])
+
+    def test_nautilus_script_handles_spaces_and_globs(self):
+        import subprocess
+        tmp = tempfile.mkdtemp()
+        fake = os.path.join(tmp, "sharepop")
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+        os.chmod(fake, 0o755)
+        script = os.path.join(HERE, "..", "data", "sharepop-nautilus-script")
+        env = dict(os.environ)
+        env["PATH"] = tmp + os.pathsep + env.get("PATH", "")
+        env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = "holiday photo.jpg\nnote [1].txt\n*.txt\n"
+        out = subprocess.run([script], capture_output=True, text=True, env=env, check=True).stdout
+        import json
+        self.assertEqual(json.loads(out), ["--send", "holiday photo.jpg", "note [1].txt", "*.txt"])
 
 
 if __name__ == "__main__":

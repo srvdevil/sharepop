@@ -15,7 +15,6 @@ import hmac
 import json
 import mimetypes
 import os
-import random
 import re
 import secrets
 import shutil
@@ -25,8 +24,10 @@ import string
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from urllib.parse import unquote, urlparse
 
 from cryptography.hazmat.primitives import hashes, padding
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -39,6 +40,8 @@ SERVICE_TYPE = "_FC9F5ED42C8A._tcp"
 DEFAULT_PORT = 46337
 MAX_FRAME = 16 * 1024 * 1024
 KEEP_ALIVE_SECONDS = 10
+MAX_CONNECTIONS = 8
+PROMPT_TIMEOUT_SECONDS = 120
 
 
 def log(*a):
@@ -338,7 +341,7 @@ class Channel:
             (1, DATA), (2, header), (3, pb((1, LAST_CHUNK), (2, len(data)))))))
 
     def send_sharing(self, ftype, field=None, body=b""):
-        self.send_bytes_payload(random.randint(1, (1 << 62)), sharing_frame(ftype, field, body))
+        self.send_bytes_payload(secrets.randbelow((1 << 62) - 1) + 1, sharing_frame(ftype, field, body))
 
     def send_disconnect(self):
         try:
@@ -360,11 +363,12 @@ class Channel:
 class Connection(Channel, threading.Thread):
     """Server side of a Quick Share transfer: a phone sends to this computer."""
 
-    def __init__(self, sock, addr, ui, download_dir, upgrader=None):
+    def __init__(self, sock, addr, ui, download_dir, upgrader=None, on_done=None):
         threading.Thread.__init__(self, daemon=True)
         self._init_channel(sock)
         self.addr, self.ui = addr, ui
         self.upgrader = upgrader      # offers a faster link (Wi-Fi Direct) if set
+        self.on_done = on_done
         self.peer_mediums = []
         self.new_sock = None
         self.our_last_write = threading.Event()
@@ -496,6 +500,8 @@ class Connection(Channel, threading.Thread):
             except OSError:
                 pass
             self.ui.closed(self)
+            if self.on_done:
+                self.on_done()
 
     # ---- bandwidth upgrade: move from Bluetooth to Wi-Fi Direct ----
     def _upgrade(self):
@@ -617,7 +623,7 @@ class Connection(Channel, threading.Thread):
         ptype = header.int(2)
         if ptype == BYTES:
             buf = self.bytes_buffers.setdefault(pid, bytearray())
-            if offset + len(body) > MAX_FRAME:
+            if offset < 0 or offset + len(body) > MAX_FRAME:
                 raise TransferError("message too large")
             buf[offset:offset + len(body)] = body
             if flags & LAST_CHUNK:
@@ -697,8 +703,8 @@ class Connection(Channel, threading.Thread):
                 self.finished = True
                 return
 
-        # Ask the person without blocking, so a phone that gives up is noticed.
-        self.sock.settimeout(None)
+        # Ask the person without blocking indefinitely, so abandoned connections time out.
+        self.sock.settimeout(PROMPT_TIMEOUT_SECONDS)
         self.ui.ask(self, self.decide)
 
     def decide(self, ok):
@@ -741,10 +747,20 @@ class Connection(Channel, threading.Thread):
 
 
 def safe_filename(name):
-    name = name.replace("\\", "/").split("/")[-1].replace("\0", "").strip()
+    name = name.replace("\\", "/").split("/")[-1]
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name).strip().lstrip(".")
     if name in ("", ".", ".."):
         name = "file"
     return name[:200]
+
+
+def is_safe_http_url(text):
+    """Allow only explicit http:// or https:// URLs without control chars or spaces."""
+    s = (text or "").strip()
+    if not s or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in s):
+        return False
+    parsed = urlparse(s)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
 def open_unique(directory, name):
@@ -754,7 +770,7 @@ def open_unique(directory, name):
         cand = name if i == 0 else "%s (%d)%s" % (stem, i, ext)
         path = os.path.join(directory, cand)
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             return path, fd
         except FileExistsError:
             continue
@@ -784,10 +800,11 @@ class Server:
         self.sock.listen(8)
         # Upper-case letters and digits, like Android's own endpoint ids: phones
         # ignore Bluetooth advertisements whose id has lower-case letters.
-        self.endpoint_id = "".join(random.choice(string.ascii_uppercase + string.digits)
+        self.endpoint_id = "".join(secrets.choice(string.ascii_uppercase + string.digits)
                                    for _ in range(4)).encode()
         self.avahi = None
         self.stopping = False
+        self._conn_slots = threading.Semaphore(MAX_CONNECTIONS)
 
     def service_name(self):
         return b64url(b"\x23" + self.endpoint_id + b"\xfc\x9f\x5e\x00\x00")
@@ -803,7 +820,15 @@ class Server:
             except OSError:
                 return
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            Connection(conn, addr, self.ui, self.download_dir).start()
+            if not self._conn_slots.acquire(blocking=False):
+                log("connection limit reached; rejecting", addr)
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            Connection(conn, addr, self.ui, self.download_dir,
+                       on_done=self._conn_slots.release).start()
 
     def _advertise_loop(self):
         info = b64url(make_endpoint_info(self.name))
@@ -925,7 +950,7 @@ def ble_advertisements(endpoint_id, endpoint_info, mac):
     conn = (bytes([(1 << 5) | 3]) + svc_hash + endpoint_id + bytes([len(endpoint_info)])
             + endpoint_info + mac + b"\x00" + b"\x00")  # no UWB address, no extra flags
     # Medium-level advertisement: version 2, socket version 2, regular (not fast)
-    token = hashlib.sha256(str(random.getrandbits(32)).encode()).digest()[:2]
+    token = hashlib.sha256(secrets.token_bytes(8)).digest()[:2]
     full = (bytes([(2 << 5) | (2 << 2)]) + svc_hash + len(conn).to_bytes(4, "big")
             + conn + token)
     dummy = os.urandom(10)
@@ -1286,7 +1311,7 @@ class WakeBeacon:
 class OutgoingItem:
     def __init__(self, path=None, text=None):
         self.path, self.text = path, text
-        self.payload_id = random.randint(1, (1 << 62))
+        self.payload_id = secrets.randbelow((1 << 62) - 1) + 1
         if path:
             self.name = os.path.basename(path)
             self.size = os.path.getsize(path)
@@ -1327,7 +1352,7 @@ class Outgoing(Channel, threading.Thread):
         raise TransferError("Could not reach %s (%s)." % (self.device.name, last))
 
     def handshake(self):
-        endpoint_id = "".join(random.choice(string.ascii_uppercase + string.digits)
+        endpoint_id = "".join(secrets.choice(string.ascii_uppercase + string.digits)
                               for _ in range(4))
         info = make_endpoint_info(self.my_name)
         self.send_frame(offline_frame(CONNECTION_REQUEST, 2, pb(
@@ -1399,12 +1424,12 @@ class Outgoing(Channel, threading.Thread):
             if it.path:
                 kind = FILE_KINDS.get(it.mime.split("/")[0], 0)
                 files.append(pb((1, it.name), (2, kind), (3, it.payload_id), (4, it.size),
-                                (5, it.mime), (6, random.randint(1, 1 << 62))))
+                                (5, it.mime), (6, secrets.randbelow((1 << 62) - 1) + 1)))
             else:
                 ttype = TEXT_URL if re.match(r"^https?://\S+$", it.text.strip()) else TEXT_PLAIN
                 title = it.text.strip().splitlines()[0][:60] if it.text.strip() else "Text"
                 texts.append(pb((2, title), (3, ttype), (4, it.payload_id), (5, it.size),
-                                (6, random.randint(1, 1 << 62))))
+                                (6, secrets.randbelow((1 << 62) - 1) + 1)))
         return pb((1, files), (2, texts))
 
     def run(self):
@@ -1552,7 +1577,7 @@ def notify(title, body="", actions=(), icon="folder-download", on_action=None):
 
     def run():
         try:
-            out = subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
+            out = subprocess.run(cmd, capture_output=True, text=True, check=False).stdout.strip()
         except FileNotFoundError:
             return
         if out and on_action:
@@ -1566,6 +1591,42 @@ def notify(title, body="", actions=(), icon="folder-download", on_action=None):
 def xdg_open(target):
     subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def connect_wifi(ssid, password):
+    """Connect to a shared Wi-Fi network without passing the password on argv."""
+    if not ssid or any(c in ssid for c in ("\n", "\r", "\0")):
+        return
+    if not password:
+        subprocess.Popen(["nmcli", "device", "wifi", "connect", ssid],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    if any(c in password for c in ("\n", "\r", "\0")):
+        return
+
+    def _run():
+        fd, path = tempfile.mkstemp(prefix="sharepop-wifi-", suffix=".psk")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("802-11-wireless-security.psk:%s\n" % password)
+            existing = subprocess.run(
+                ["nmcli", "-t", "-f", "NAME", "connection", "show"],
+                capture_output=True, text=True, check=False).stdout.splitlines()
+            if ssid not in existing:
+                subprocess.run(
+                    ["nmcli", "connection", "add", "type", "wifi", "ifname", "*",
+                     "con-name", ssid, "ssid", ssid, "wifi-sec.key-mgmt", "wpa-psk"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            subprocess.run(
+                ["nmcli", "connection", "up", "id", ssid, "passwd-file", path],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    threading.Thread(target=_run, daemon=True).start()
 
 
 class GtkUI:
@@ -1751,26 +1812,19 @@ class GtkUI:
         for text, ttype in texts:
             clipboard.set_text(text, -1)
             clipboard.store()
-            if ttype == TEXT_URL:
+            if ttype == TEXT_URL and is_safe_http_url(text):
                 notify("Link from %s" % name, text + "\n(copied to clipboard)",
                        [("open", "Open link")], icon="web-browser",
-                       on_action=lambda _k, t=text: xdg_open(t))
+                       on_action=lambda _k, t=text.strip(): xdg_open(t))
             else:
                 preview = text if len(text) < 200 else text[:200] + "…"
                 notify("Text from %s copied to clipboard" % name, preview,
                        icon="edit-paste")
         for ssid, password in wifi:
-            def connect(_k, s=ssid, p=password):
-                cmd = ["nmcli", "device", "wifi", "connect", s]
-                if p:
-                    cmd += ["password", p]
-                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if password:
-                clipboard.set_text(password, -1)
-                clipboard.store()
             notify("Wi-Fi network from %s" % name,
-                   "%s%s" % (ssid, " · password copied to clipboard" if password else ""),
-                   [("connect", "Connect")], icon="network-wireless", on_action=connect)
+                   "%s · click Connect to join" % ssid,
+                   [("connect", "Connect")], icon="network-wireless",
+                   on_action=lambda _k, s=ssid, p=password: connect_wifi(s, p))
 
 
 class SendWindow:
@@ -2011,7 +2065,7 @@ PID_FILE = os.path.join(RUNTIME_DIR, "sharepop.pid")
 def default_download_dir():
     try:
         d = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True,
-                           text=True).stdout.strip()
+                           text=True, check=False).stdout.strip()
         if d and d != os.path.expanduser("~"):
             return d
     except FileNotFoundError:
@@ -2101,7 +2155,6 @@ def send_main(paths, text, cfg):
             return
     for p in paths:
         if p.startswith("file://"):
-            from urllib.parse import unquote, urlparse
             p = unquote(urlparse(p).path)
         if os.path.isdir(p):
             print("Skipping folder %s (only files can be sent)" % p, file=sys.stderr)

@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system test & lint dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-cryptography shellcheck desktop-file-utils
+
+      - name: Run protocol and unit tests
+        run: python3 tests/test_protocol.py
+
+      - name: Run ShellCheck on shell scripts
+        run: shellcheck install.sh uninstall.sh build-deb.sh data/sharepop-nautilus-script
+
+      - name: Validate desktop entries
+        run: desktop-file-validate data/sharepop.desktop data/sharepop-autostart.desktop
+
+      - name: Build .deb package
+        run: ./build-deb.sh
