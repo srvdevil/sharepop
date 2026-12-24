@@ -34,7 +34,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 APP = "sharepop"
 SERVICE_TYPE = "_FC9F5ED42C8A._tcp"
 DEFAULT_PORT = 46337

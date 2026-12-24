@@ -27,7 +27,7 @@
 Download `sharepop_<version>_all.deb` from the [Releases](../../releases) page, then:
 
 ```bash
-sudo apt install ./sharepop_1.2.0_all.deb
+sudo apt install ./sharepop_1.2.1_all.deb
 ```
 
 Log out and back in, or run `sharepop` once. It starts at login from then on.
@@ -131,6 +131,7 @@ python3 tests/test_protocol.py
 Lightweight, privacy-first Linux productivity apps inspired by macOS and Windows:
 
 - **SharePop** — Quick Share for Linux (Android ↔ Linux file, link & text sharing)
+- **[PreviewPop](https://github.com/srvdevil/previewpop)** — macOS Quick Look-style Spacebar file preview for Linux
 - **[PastePop](https://github.com/srvdevil/pastepop)** — `Win+V` clipboard history popup for Linux
 - **[SearchPop](https://github.com/srvdevil/searchpop)** — Mac-style `Super+Space` quick search for Linux
 
