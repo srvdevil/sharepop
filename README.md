@@ -1,5 +1,9 @@
 # SharePop
 
+[![Release](https://img.shields.io/github/v/release/srvdevil/sharepop?style=flat-square)](https://github.com/srvdevil/sharepop/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/srvdevil/sharepop/ci.yml?style=flat-square&label=CI)](https://github.com/srvdevil/sharepop/actions)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
+
 **Quick Share for Linux.** Share from your Android phone, pick your computer, and the file lands in your Downloads folder. Right-click a file on the computer to send it the other way. Like AirDrop, but for Android and Linux.
 
 ![SharePop asking to accept a transfer](docs/screenshot.png)
@@ -134,6 +138,7 @@ Lightweight, privacy-first Linux productivity apps inspired by macOS and Windows
 - **[PreviewPop](https://github.com/srvdevil/previewpop)** — macOS Quick Look-style Spacebar file preview for Linux
 - **[PastePop](https://github.com/srvdevil/pastepop)** — `Win+V` clipboard history popup for Linux
 - **[SearchPop](https://github.com/srvdevil/searchpop)** — Mac-style `Super+Space` quick search for Linux
+- **[CursorPop](https://github.com/srvdevil/cursorpop)** — macOS-style Shake Mouse Pointer to Locate for Linux (X11)
 
 ## License
 
