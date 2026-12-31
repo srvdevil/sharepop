@@ -31,7 +31,7 @@
 Download `sharepop_<version>_all.deb` from the [Releases](../../releases) page, then:
 
 ```bash
-sudo apt install ./sharepop_1.2.1_all.deb
+sudo apt install ./sharepop_1.2.2_all.deb
 ```
 
 Log out and back in, or run `sharepop` once. It starts at login from then on.
@@ -77,6 +77,8 @@ Settings are saved in `~/.config/sharepop/config.json`. By default, phones see y
 
 ## Troubleshooting
 
+SharePop keeps a small log of connections in `~/.cache/sharepop/log`. It shows how far a failed transfer got.
+
 **The computer doesn't show up on the phone.**
 
 1. Make sure both are on the same Wi-Fi network (not a guest network, and not a network that isolates devices from each other).
@@ -114,7 +116,9 @@ SharePop speaks the Quick Share protocol over your local network. It announces i
 
 Everything is in one Python file, [`src/sharepop`](src/sharepop), including a tiny protobuf encoder, so the only library it needs is `cryptography`. The protocol was worked out by the [NearDrop](https://github.com/grishka/NearDrop) project for macOS; its [protocol notes](https://github.com/grishka/NearDrop/blob/master/PROTOCOL.md) are the best description available.
 
-Over Bluetooth, SharePop does what Google's [Nearby Connections](https://github.com/google/nearby) library does: a small Bluetooth LE advertisement says a Quick Share receiver is here, the phone reads the full details (name and Bluetooth address) from a GATT service, then connects over Bluetooth Classic (RFCOMM) and runs the same protocol as over Wi-Fi. It goes through BlueZ over D-Bus and doesn't need root. Your computer's Bluetooth name and visibility are left alone.
+Over Bluetooth, SharePop does what Google's [Nearby Connections](https://github.com/google/nearby) library does: a small Bluetooth LE advertisement says a Quick Share receiver is here, the phone reads the full details (name and Bluetooth address) from a GATT service, then connects over Bluetooth Classic (RFCOMM) and runs the same protocol as over Wi-Fi. It goes through BlueZ over D-Bus and doesn't need root. If both devices are on the same Wi-Fi network, the transfer then moves from Bluetooth to Wi-Fi by itself.
+
+Linux only takes Bluetooth connections from paired devices unless the adapter is "connectable", so SharePop switches that on while it runs and off when it stops. During that time, other devices may see your computer in their Bluetooth lists. Pairing still needs your approval, and `sharepop --bluetooth off` avoids all of this.
 
 Sending is the same protocol the other way round: SharePop finds receivers with `avahi-browse`, connects, and plays the phone's part of the handshake.
 
@@ -126,7 +130,7 @@ python3 tests/test_protocol.py
 
 ### Limitations
 
-- Transfers over Bluetooth are slow (about 50 KB/s): fine for photos, too slow for long videos. Phones on the same Wi-Fi network as the computer always use Wi-Fi at full speed. Switching a Bluetooth transfer over to Wi-Fi Direct, as Quick Share does between phones, is being worked on.
+- When a phone switches its Wi-Fi off or is on another network, the transfer stays on Bluetooth and is slow (about 50 KB/s): fine for photos, too slow for long videos. Setting up a direct Wi-Fi link for that case (Wi-Fi Direct) is being worked on.
 - Apps (APK sharing) are declined. Files, links, text and Wi-Fi networks work.
 - iPhones can't use Quick Share. For those, try [LocalSend](https://localsend.org).
 

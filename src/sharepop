@@ -10,6 +10,7 @@ Not affiliated with Google. Protocol notes: https://github.com/grishka/NearDrop
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import hmac
 import json
@@ -34,7 +35,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 APP = "sharepop"
 SERVICE_TYPE = "_FC9F5ED42C8A._tcp"
 DEFAULT_PORT = 46337
@@ -44,9 +45,41 @@ MAX_CONNECTIONS = 8
 PROMPT_TIMEOUT_SECONDS = 120
 
 
+LOG_FILE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                        "sharepop", "log")
+LOG_LIMIT = 256 * 1024
+DEBUG = bool(os.environ.get("SHAREPOP_DEBUG"))
+_log_fh = None
+_log_lock = threading.Lock()
+
+
+def open_log():
+    """Keep a small log of the background receiver (one older file is kept)."""
+    global _log_fh
+    try:
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > LOG_LIMIT:
+            os.replace(LOG_FILE, LOG_FILE + ".old")
+        fd = os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        _log_fh = os.fdopen(fd, "a", buffering=1, errors="replace")
+    except OSError:
+        _log_fh = None
+
+
 def log(*a):
-    if os.environ.get("SHAREPOP_DEBUG"):
-        print("[sharepop]", *a, file=sys.stderr, flush=True)
+    if not (DEBUG or _log_fh):
+        return
+    now = time.time()
+    line = "%s.%03d %s" % (time.strftime("%m-%d %H:%M:%S", time.localtime(now)),
+                           int(now % 1 * 1000), " ".join(str(x) for x in a))
+    with _log_lock:
+        if DEBUG:
+            print("[sharepop]", line, file=sys.stderr, flush=True)
+        if _log_fh:
+            try:
+                _log_fh.write(line + "\n")
+            except (OSError, ValueError):
+                pass
 
 
 # --------------------------------------------------------------------------
@@ -153,7 +186,7 @@ BANDWIDTH_UPGRADE, BANDWIDTH_UPGRADE_RETRY = 4, 12
 # Bandwidth upgrade events and mediums
 UPGRADE_PATH_AVAILABLE, LAST_WRITE_TO_PRIOR_CHANNEL, SAFE_TO_CLOSE_PRIOR_CHANNEL = 1, 2, 3
 CLIENT_INTRODUCTION, UPGRADE_FAILURE, CLIENT_INTRODUCTION_ACK = 4, 5, 6
-MEDIUM_WIFI_DIRECT = 8
+MEDIUM_WIFI_LAN, MEDIUM_WIFI_DIRECT = 5, 8
 # Payload types / packet types / flags
 BYTES, FILE = 1, 2
 DATA, CONTROL = 1, 2
@@ -301,7 +334,8 @@ class Channel:
         until the new connection takes over; force=True writes to the old one."""
         with self.send_lock:
             while self.writes_paused and not force:
-                self.send_lock.wait()
+                if not self.send_lock.wait(20):
+                    raise TimeoutError("link upgrade did not finish")
             self.out_seq += 1
             d2d = pb((1, offline), (2, self.out_seq))
             iv = os.urandom(16)
@@ -363,12 +397,16 @@ class Channel:
 class Connection(Channel, threading.Thread):
     """Server side of a Quick Share transfer: a phone sends to this computer."""
 
+    count = 0
+    waiting = {}    # phone's endpoint id -> Connection expecting it on a faster link
+
     def __init__(self, sock, addr, ui, download_dir, upgrader=None, on_done=None):
         threading.Thread.__init__(self, daemon=True)
         self._init_channel(sock)
         self.addr, self.ui = addr, ui
-        self.upgrader = upgrader      # offers a faster link (Wi-Fi Direct) if set
+        self.upgrader = upgrader      # offers a faster link (Wi-Fi) if set
         self.on_done = on_done
+        self.peer_id = ""
         self.peer_mediums = []
         self.new_sock = None
         self.our_last_write = threading.Event()
@@ -387,13 +425,30 @@ class Connection(Channel, threading.Thread):
         self.total_bytes = 0
         self.received_bytes = 0
         self.cancelled_by_user = False
+        Connection.count += 1
+        self.tag = "#%d" % Connection.count
+        self.stage = "connected"
+
+    def step(self, stage):
+        self.stage = stage
+        log(self.tag, stage)
 
     # ---- handshake ----
     def handshake(self):
+        """False if this was not a new transfer but a running one changing links."""
         req = Msg(self.recv_frame()).msg(2)
+        if req.int(1) == BANDWIDTH_UPGRADE and req.msg(5).int(1) == CLIENT_INTRODUCTION:
+            peer_id = req.msg(5).msg(3).str(1)
+            other = Connection.waiting.pop(peer_id, None)
+            if other is None:
+                raise TransferError("nobody is waiting for %r" % peer_id)
+            log(self.tag, "is the Wi-Fi link for", other.tag)
+            other.take_new_link(self.sock)
+            return False
         if req.int(1) != CONNECTION_REQUEST:
             raise TransferError("expected connection request")
         cr = req.msg(2)
+        self.peer_id = cr.str(1)
         self.sender_name, self.sender_kind = parse_endpoint_info(cr.bytes(6))
         for v in cr.f.get(5, []):  # supported upgrade mediums, packed or not
             if isinstance(v, bytes):
@@ -403,7 +458,8 @@ class Connection(Channel, threading.Thread):
                     self.peer_mediums.append(m)
             else:
                 self.peer_mediums.append(v)
-        log("connection request from", self.sender_name, self.addr,
+        self.step("connection request")
+        log(self.tag, "from", self.sender_name, self.sender_kind, "id", cr.str(1),
             "mediums", self.peer_mediums)
 
         # UKEY2 ClientInit
@@ -432,6 +488,7 @@ class Connection(Channel, threading.Thread):
         server_init_raw = pb((1, 3), (2, server_init))
         self.send_frame(server_init_raw)
 
+        self.step("sent server init")
         # UKEY2 ClientFinish
         client_finish_raw = self.recv_frame()
         if not hmac.compare_digest(hashlib.sha512(client_finish_raw).digest(), commitment):
@@ -447,6 +504,7 @@ class Connection(Channel, threading.Thread):
 
         self.derive_keys(shared, client_init_raw, server_init_raw, is_client=False)
 
+        self.step("keys agreed")
         # Plain-text connection responses, then everything is encrypted.
         resp = Msg(self.recv_frame()).msg(2)
         if resp.int(1) != CONNECTION_RESPONSE or resp.msg(3).int(3) != 1:
@@ -454,18 +512,24 @@ class Connection(Channel, threading.Thread):
         self.send_frame(offline_frame(CONNECTION_RESPONSE, 3, pb(
             (1, 0), (3, 1), (4, pb((1, 100))))))  # status OK, ACCEPT, OS LINUX
         self.encrypted = True
+        self.step("encrypted")
         self.start_keep_alive()
-        if self.upgrader and MEDIUM_WIFI_DIRECT in self.peer_mediums:
+        if self.upgrader and self.upgrader.medium in self.peer_mediums:
             threading.Thread(target=self._upgrade, daemon=True).start()
         self.send_sharing(PAIRED_KEY_ENCRYPTION, 4, pb(
             (1, os.urandom(72)), (2, os.urandom(6))))
+        return True
 
     # ---- main loop ----
     def run(self):
         try:
             self.sock.settimeout(60)
-            self.handshake()
-            while not self.finished:
+            log(self.tag, "connected from", self.addr)
+            if not self.handshake():
+                self.sock = None    # now belongs to the other connection
+                return
+            # If the last data arrives while changing links, complete the change first.
+            while not self.finished or self.writes_paused:
                 v1 = Msg(self.recv_secure()).msg(2)
                 ftype = v1.int(1)
                 if ftype == PAYLOAD_TRANSFER:
@@ -474,6 +538,7 @@ class Connection(Channel, threading.Thread):
                     if not v1.msg(6).int(1):
                         self.send_secure(offline_frame(KEEP_ALIVE, 6, pb((1, True))))
                 elif ftype == DISCONNECTION:
+                    log(self.tag, "phone disconnected after '%s'" % self.stage)
                     if not self.finished and self.accepted:
                         raise TransferError("%s stopped sharing" % self.sender_name)
                     break
@@ -488,88 +553,58 @@ class Connection(Channel, threading.Thread):
                 self.send_disconnect()
                 time.sleep(0.3)
         except Exception as e:
-            log("connection ended:", repr(e))
+            log(self.tag, "ended after '%s':" % self.stage, repr(e))
             self.cleanup_partial()
             if self.accepted and not self.finished and not self.cancelled_by_user:
                 self.ui.failed(self, str(e) if isinstance(e, TransferError)
                                else "%s stopped sharing" % self.sender_name)
         finally:
             self.closed.set()
-            try:
-                self.sock.close()
-            except OSError:
-                pass
-            self.ui.closed(self)
+            if Connection.waiting.get(self.peer_id) is self:
+                del Connection.waiting[self.peer_id]
+            for sock in {self.sock, self.new_sock} - {None}:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            if self.sock is not None:
+                self.ui.closed(self)
             if self.on_done:
                 self.on_done()
 
-    # ---- bandwidth upgrade: move from Bluetooth to Wi-Fi Direct ----
+    # ---- bandwidth upgrade: move from Bluetooth to Wi-Fi ----
     def _upgrade(self):
-        lsock = None
+        """Offer the phone a faster link. It connects to SharePop's normal port and
+        introduces itself there (see handshake), so firewalls need no extra hole."""
         try:
-            info = self.upgrader.start()
-            if not info:
-                log("upgrade: no fast link available")
+            path = self.upgrader.path()
+            if not path:
+                log(self.tag, "upgrade: no faster link available")
                 return
-            lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            lsock.bind(("0.0.0.0", 0))
-            lsock.listen(1)
-            port = lsock.getsockname()[1]
-            creds = pb((1, info["ssid"]), (2, info["password"]), (3, port),
-                       (4, info.get("freq", -1)), (5, info["ip"]))
-            path = pb((1, MEDIUM_WIFI_DIRECT), (6, creds), (7, False), (9, True))
-            log("upgrade: offering Wi-Fi Direct", info["ssid"], info["ip"], port)
+            Connection.waiting[self.peer_id] = self
+            log(self.tag, "upgrade: offering", self.upgrader)
             self.send_secure(offline_frame(BANDWIDTH_UPGRADE, 5, pb(
                 (1, UPGRADE_PATH_AVAILABLE), (2, path))))
-            lsock.settimeout(45)
-            new, addr = lsock.accept()
-            new.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            new.settimeout(30)
-            log("upgrade: phone connected from", addr)
-            intro = Msg(self._recv_from(new)).msg(2)
-            if intro.int(1) != BANDWIDTH_UPGRADE or \
-                    intro.msg(5).int(1) != CLIENT_INTRODUCTION:
-                raise TransferError("expected client introduction")
-            log("upgrade: client introduction", intro.msg(5).msg(3).str(1))
-            ack = offline_frame(BANDWIDTH_UPGRADE, 5, pb((1, CLIENT_INTRODUCTION_ACK),
-                                                         (4, b"")))
-            new.sendall(struct.pack(">I", len(ack)) + ack)
-            new.settimeout(60)
-            self.new_sock = new
-            with self.send_lock:
-                self.writes_paused = True
-            self.send_secure(offline_frame(BANDWIDTH_UPGRADE, 5, pb(
-                (1, LAST_WRITE_TO_PRIOR_CHANNEL))), force=True)
-            self.our_last_write.set()
-            log("upgrade: sent last write on the old link")
-        except Exception as e:
-            log("upgrade failed:", repr(e))
-            with self.send_lock:
-                self.writes_paused = False
-                self.send_lock.notify_all()
-        finally:
-            if lsock:
-                lsock.close()
+        except OSError as e:
+            log(self.tag, "upgrade not offered:", repr(e))
 
-    @staticmethod
-    def _recv_from(sock):
-        def exact(n):
-            buf = bytearray()
-            while len(buf) < n:
-                c = sock.recv(n - len(buf))
-                if not c:
-                    raise ConnectionError("closed")
-                buf += c
-            return bytes(buf)
-        (ln,) = struct.unpack(">I", exact(4))
-        if ln > MAX_FRAME:
-            raise TransferError("frame too large")
-        return exact(ln)
+    def take_new_link(self, new):
+        """The phone arrived on the faster link: acknowledge, then retire the old one."""
+        if self.closed.is_set():
+            raise TransferError("transfer already over")
+        ack = offline_frame(BANDWIDTH_UPGRADE, 5, pb((1, CLIENT_INTRODUCTION_ACK), (4, b"")))
+        new.sendall(struct.pack(">I", len(ack)) + ack)
+        new.settimeout(60)
+        self.new_sock = new
+        with self.send_lock:
+            self.writes_paused = True
+        self.send_secure(offline_frame(BANDWIDTH_UPGRADE, 5, pb(
+            (1, LAST_WRITE_TO_PRIOR_CHANNEL))), force=True)
+        self.our_last_write.set()
 
     def on_upgrade_frame(self, bwu):
         ev = bwu.int(1)
-        log("upgrade event from phone:", ev)
+        log(self.tag, "upgrade event from phone:", ev)
         if ev == LAST_WRITE_TO_PRIOR_CHANNEL:
             self.our_last_write.wait(10)
             self.send_secure(offline_frame(BANDWIDTH_UPGRADE, 5, pb(
@@ -582,10 +617,11 @@ class Connection(Channel, threading.Thread):
                     old.sendall(struct.pack(">I", len(bye)) + bye)
                 except OSError:
                     pass
-                self.sock = self.new_sock
+                self.new_sock.settimeout(old.gettimeout())
+                self.sock, self.new_sock = self.new_sock, None
                 self.writes_paused = False
                 self.send_lock.notify_all()
-            log("upgrade: now on Wi-Fi Direct")
+            log(self.tag, "upgrade: now on Wi-Fi")
 
             def drain():
                 try:
@@ -596,7 +632,8 @@ class Connection(Channel, threading.Thread):
                 old.close()
             threading.Thread(target=drain, daemon=True).start()
         elif ev == UPGRADE_FAILURE:
-            log("upgrade: phone reported failure")
+            log(self.tag, "upgrade: phone could not use the faster link, staying on this one")
+            Connection.waiting.pop(self.peer_id, None)
             with self.send_lock:
                 self.writes_paused = False
                 self.send_lock.notify_all()
@@ -650,6 +687,7 @@ class Connection(Channel, threading.Thread):
         self.pending.discard(pid)
         if self.accepted and not self.pending and not self.finished:
             self.finished = True
+            self.step("finished")
             files = [f.path for f in self.files.values()]
             self.ui.finished(self, files, self.received_texts, self.received_wifi)
 
@@ -671,6 +709,7 @@ class Connection(Channel, threading.Thread):
         elif ftype == PAIRED_KEY_RESULT:
             pass
         elif ftype == INTRODUCTION:
+            self.step("introduction")
             self.on_introduction(v1.msg(2))
         elif ftype == CANCEL:
             raise TransferError("%s cancelled the transfer" % self.sender_name)
@@ -703,6 +742,8 @@ class Connection(Channel, threading.Thread):
                 self.finished = True
                 return
 
+        self.step("asking: %d files, %d texts, %d bytes"
+                  % (len(self.files), len(self.texts), self.total_bytes))
         # Ask the person without blocking indefinitely, so abandoned connections time out.
         self.sock.settimeout(PROMPT_TIMEOUT_SECONDS)
         self.ui.ask(self, self.decide)
@@ -712,6 +753,7 @@ class Connection(Channel, threading.Thread):
         if self.closed.is_set() or self.decided:
             return
         self.decided = True
+        self.step("accepted" if ok else "declined")
         try:
             if not ok:
                 self.finished = True
@@ -724,7 +766,7 @@ class Connection(Channel, threading.Thread):
             self.sock.settimeout(60)
             self.send_sharing(RESPONSE, 3, pb((1, ACCEPT)))
         except (OSError, TransferError) as e:
-            log("could not answer:", repr(e))
+            log(self.tag, "could not answer:", type(e).__name__)
             self.ui.failed(self, "Could not receive from %s: %s" % (self.sender_name, e))
             self.cancelled_by_user = True
             try:
@@ -744,6 +786,46 @@ class Connection(Channel, threading.Thread):
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+
+
+def lan_ipv4():
+    """This computer's IPv4 address on the local network (not VPNs or virtual bridges)."""
+    try:
+        with open("/proc/net/route") as fh:
+            rows = [ln.split() for ln in fh.readlines()[1:]]
+    except OSError:
+        return None
+    routes = sorted((int(r[6]), r[0]) for r in rows if r[1] == "00000000")
+    for _metric, iface in routes:
+        if not os.path.exists("/sys/class/net/%s/device" % iface):
+            continue
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+            try:
+                res = fcntl.ioctl(sk.fileno(), 0x8915,  # SIOCGIFADDR
+                                  struct.pack("256s", iface.encode()[:15]))
+                return socket.inet_ntoa(res[20:24])
+            except OSError:
+                continue
+    return None
+
+
+class LanUpgrader:
+    """Moves a Bluetooth transfer to the Wi-Fi network both devices are on."""
+
+    medium = MEDIUM_WIFI_LAN
+
+    def __init__(self, port):
+        self.port, self.ip = port, None
+
+    def path(self):
+        self.ip = lan_ipv4()
+        if not self.ip:
+            return None
+        return pb((1, self.medium), (3, pb((1, socket.inet_aton(self.ip)), (2, self.port))),
+                  (7, False), (9, True))
+
+    def __str__(self):
+        return "Wi-Fi network, %s port %d" % (self.ip, self.port)
 
 
 def safe_filename(name):
@@ -820,15 +902,19 @@ class Server:
             except OSError:
                 return
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            if not self._conn_slots.acquire(blocking=False):
-                log("connection limit reached; rejecting", addr)
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-                continue
-            Connection(conn, addr, self.ui, self.download_dir,
-                       on_done=self._conn_slots.release).start()
+            self.receive(conn, addr)
+
+    def receive(self, conn, addr, upgrader=None):
+        """Handle an incoming connection (Wi-Fi or Bluetooth), up to MAX_CONNECTIONS."""
+        if not self._conn_slots.acquire(blocking=False):
+            log("connection limit reached; rejecting", addr)
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        Connection(conn, addr, self.ui, self.download_dir, upgrader=upgrader,
+                   on_done=self._conn_slots.release).start()
 
     def _advertise_loop(self):
         info = b64url(make_endpoint_info(self.name))
@@ -1005,6 +1091,9 @@ class BluetoothReceiver:
         self.regs = []
         self.adapter = None
         self.full_adv = b""
+        self.connectable_step = False   # our own short "discoverable" pulse is running
+        self.old_timeout = None
+        self.stopping = False
 
     def start(self):
         try:
@@ -1017,6 +1106,9 @@ class BluetoothReceiver:
         except Exception as e:
             log("bluetooth: no system bus:", e)
             return
+        self.bus.signal_subscribe("org.bluez", "org.freedesktop.DBus.Properties",
+                                  "PropertiesChanged", None, "org.bluez.Adapter1",
+                                  Gio.DBusSignalFlags.NONE, self._adapter_changed)
         Gio.bus_watch_name_on_connection(self.bus, "org.bluez", Gio.BusNameWatcherFlags.NONE,
                                          lambda *a: self._register(),
                                          lambda *a: self._unexport())
@@ -1106,12 +1198,64 @@ class BluetoothReceiver:
                     log("bluetooth:", what, "failed:", e)
             return cb
         self._register_profile(0)
+        self._make_connectable()
         self.bus.call("org.bluez", self.adapter, "org.bluez.GattManager1",
                       "RegisterApplication", GLib.Variant("(oa{sv})", (self.APP, {})),
                       None, 0, -1, None, done("GATT service"))
         self.bus.call("org.bluez", self.adapter, "org.bluez.LEAdvertisingManager1",
                       "RegisterAdvertisement", GLib.Variant("(oa{sv})", (self.ADV, {})),
                       None, 0, -1, None, done("BLE advertisement"))
+
+    # ---- accepting phones that were never paired ----
+    # Linux refuses Bluetooth connections from unpaired devices unless the adapter is
+    # "connectable", and BlueZ only offers that together with "discoverable". But when
+    # discoverable runs out by itself, connectable stays on. So: discoverable for 1 s.
+    def _adapter_prop(self, name):
+        return self.bus.call_sync("org.bluez", self.adapter, "org.freedesktop.DBus.Properties",
+                                  "Get", self.GLib.Variant("(ss)", ("org.bluez.Adapter1", name)),
+                                  None, 0, 3000, None).unpack()[0]
+
+    def _set_adapter_prop(self, name, sig, value):
+        GLib = self.GLib
+        self.bus.call_sync("org.bluez", self.adapter, "org.freedesktop.DBus.Properties", "Set",
+                           GLib.Variant("(ssv)", ("org.bluez.Adapter1", name,
+                                                  GLib.Variant(sig, value))),
+                           None, 0, 3000, None)
+
+    def _make_connectable(self):
+        try:
+            if self.connectable_step or not self._adapter_prop("Powered") \
+                    or self._adapter_prop("Discoverable"):
+                return  # already connectable, or we are told when that changes
+            self.old_timeout = self._adapter_prop("DiscoverableTimeout")
+            self.connectable_step = True
+            self._set_adapter_prop("DiscoverableTimeout", "u", 1)
+            self._set_adapter_prop("Discoverable", "b", True)
+        except Exception as e:
+            log("bluetooth: could not accept unpaired phones:", e)
+            self._restore_timeout()
+
+    def _restore_timeout(self):
+        self.connectable_step = False
+        if self.old_timeout is not None:
+            try:
+                self._set_adapter_prop("DiscoverableTimeout", "u", self.old_timeout)
+            except Exception as e:
+                log("bluetooth: could not restore the visibility timeout:", e)
+            self.old_timeout = None
+
+    def _adapter_changed(self, _bus, _sender, path, _iface, _signal, params):
+        if self.stopping or path != self.adapter:
+            return
+        changed = params.unpack()[1]
+        if changed.get("Powered") is False:
+            self._restore_timeout()
+        elif changed.get("Discoverable") is False and self.connectable_step:
+            self._restore_timeout()
+            log("bluetooth: accepting unpaired phones")
+        elif changed.get("Powered") or changed.get("Discoverable") is False:
+            # Bluetooth came back, or a settings window switched visibility off
+            self._make_connectable()
 
     def _register_profile(self, attempt):
         # The RFCOMM channel must be explicit, or BlueZ leaves it out of the SDP
@@ -1142,10 +1286,18 @@ class BluetoothReceiver:
     def stop(self):
         if not self.bus or not self.adapter:
             return
+        self.stopping = True
         calls = [(self.adapter, "org.bluez.LEAdvertisingManager1", "UnregisterAdvertisement",
                   self.ADV),
                  (self.adapter, "org.bluez.GattManager1", "UnregisterApplication", self.APP),
                  ("/org/bluez", "org.bluez.ProfileManager1", "UnregisterProfile", self.PROFILE)]
+        try:
+            self._restore_timeout()
+            if not self._adapter_prop("Discoverable"):
+                self._set_adapter_prop("Discoverable", "b", True)
+                self._set_adapter_prop("Discoverable", "b", False)   # also ends connectable
+        except Exception:
+            pass
         for path, iface, method, arg in calls:
             try:
                 self.bus.call_sync("org.bluez", path, iface, method,
@@ -2268,13 +2420,16 @@ def main():
     with open(PID_FILE, "w") as fh:
         fh.write(str(os.getpid()))
 
+    open_log()
+    log("---- SharePop", VERSION, "started")
     ui = GtkUI(folder)
     server = Server(name, int(cfg.get("port") or DEFAULT_PORT), folder, ui)
     server.start()
     bt = None
     if cfg.get("bluetooth", True):
         bt = BluetoothReceiver(name, server.endpoint_id,
-                               lambda sock, dev: Connection(sock, dev, ui, folder).start())
+                               lambda sock, dev: server.receive(
+                                   sock, dev, upgrader=LanUpgrader(server.port)))
         bt.start()
     print("SharePop %s: visible to Android phones as \"%s\" (port %d). "
           "Files go to %s." % (VERSION, name, server.port, folder), flush=True)

@@ -17,6 +17,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 from cryptography.hazmat.primitives import padding
@@ -393,95 +394,151 @@ class SendTest(unittest.TestCase):
         self.assertEqual(seen[-1], [])
 
 
-class LocalUpgrader:
-    """Pretends a Wi-Fi Direct group is up, on the loopback interface."""
-    def start(self):
-        return {"ssid": "DIRECT-xy-Test", "password": "secret12", "ip": "127.0.0.1",
-                "freq": 2437}
+class LoopbackUpgrader(sp.LanUpgrader):
+    def path(self):
+        self.ip = "127.0.0.1"
+        return pb((1, self.medium), (3, pb((1, socket.inet_aton(self.ip)), (2, self.port))),
+                  (7, False), (9, True))
 
 
 class UpgradeTest(unittest.TestCase):
-    """A phone starts on one link (Bluetooth in real life), then moves to a faster one."""
+    """A phone starts on one link (Bluetooth in real life), then moves to Wi-Fi."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
+        self.ui = HeadlessUI()
+        self.server = sp.Server("Test PC", 0, self.tmp, self.ui)
+        threading.Thread(target=self.server._accept_loop, daemon=True).start()
+        lsock = socket.socket()
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(1)
+
+        def serve():
+            c, a = lsock.accept()
+            self.server.receive(c, a, upgrader=LoopbackUpgrader(self.server.port))
+        threading.Thread(target=serve, daemon=True).start()
+        self.phone = FakePhone(lsock.getsockname()[1])
+        self.phone.mediums = [5, 8, 3]
+        self.phone.handshake()
+        lsock.close()
 
     def tearDown(self):
+        self.server.stop()
         while OPEN_PHONES:
             OPEN_PHONES.pop().sock.close()
 
     def bwu(self, event, body=b""):
         return sp.offline_frame(sp.BANDWIDTH_UPGRADE, 5, pb((1, event)) + body)
 
-    def test_upgrade_then_transfer(self):
-        ui = HeadlessUI()
-        lsock = socket.socket()
-        lsock.bind(("127.0.0.1", 0))
-        lsock.listen(1)
-        self.addCleanup(lsock.close)
+    def next_event(self):
+        while True:
+            v1 = self.phone.recv_secure()
+            if v1.int(1) == sp.BANDWIDTH_UPGRADE:
+                return v1.msg(5)
 
-        def serve():
-            c, a = lsock.accept()
-            sp.Connection(c, a, ui, self.tmp, upgrader=LocalUpgrader()).start()
-        threading.Thread(target=serve, daemon=True).start()
-        phone = FakePhone(lsock.getsockname()[1])
-        phone.mediums = [8, 3]
-        phone.handshake()
+    def offered(self):
+        ev = self.next_event()
+        self.assertEqual(ev.int(1), sp.UPGRADE_PATH_AVAILABLE)
+        self.assertEqual(ev.msg(2).int(1), sp.MEDIUM_WIFI_LAN)
+        lan = ev.msg(2).msg(3)
+        self.assertEqual(lan.int(2), self.server.port)
+        return socket.inet_ntoa(lan.bytes(1)), lan.int(2)
 
-        old, new = phone.sock, None
-        got_last_write = got_safe = False
-        pending_sharing = []
-        while not got_safe:
-            v1 = phone.recv_secure()
-            t = v1.int(1)
-            if t == sp.BANDWIDTH_UPGRADE:
-                ev = v1.msg(5).int(1)
-                if ev == sp.UPGRADE_PATH_AVAILABLE:
-                    info = v1.msg(5).msg(2)
-                    self.assertEqual(info.int(1), sp.MEDIUM_WIFI_DIRECT)
-                    creds = info.msg(6)
-                    self.assertEqual(creds.str(1), "DIRECT-xy-Test")
-                    new = socket.create_connection((creds.str(5), creds.int(3)), timeout=10)
-                    intro = self.bwu(sp.CLIENT_INTRODUCTION, pb((3, pb((1, "ABCD")))))
-                    new.sendall(struct.pack(">I", len(intro)) + intro)
-                    ln = struct.unpack(">I", new.recv(4))[0]
-                    ack = Msg(new.recv(ln)).msg(2).msg(5)
-                    self.assertEqual(ack.int(1), sp.CLIENT_INTRODUCTION_ACK)
-                    phone.send_secure(self.bwu(sp.LAST_WRITE_TO_PRIOR_CHANNEL))
-                elif ev == sp.LAST_WRITE_TO_PRIOR_CHANNEL:
-                    got_last_write = True
-                    phone.send_secure(self.bwu(sp.SAFE_TO_CLOSE_PRIOR_CHANNEL))
-                elif ev == sp.SAFE_TO_CLOSE_PRIOR_CHANNEL:
-                    got_safe = True
-            elif t == sp.PAYLOAD_TRANSFER:
-                pending_sharing.append(v1)
-        self.assertTrue(got_last_write)
-        # Old link: plaintext disconnection from the server, then switch.
+    def introduce(self, addr, endpoint_id="ABCD"):
+        new = socket.create_connection(addr, timeout=10)
+        self.addCleanup(new.close)
+        intro = self.bwu(sp.CLIENT_INTRODUCTION, pb((3, pb((1, endpoint_id)))))
+        new.sendall(struct.pack(">I", len(intro)) + intro)
+        return new
+
+    def join(self, addr):
+        new = self.introduce(addr)
+        ln = struct.unpack(">I", new.recv(4))[0]
+        ack = Msg(new.recv(ln)).msg(2).msg(5)
+        self.assertEqual(ack.int(1), sp.CLIENT_INTRODUCTION_ACK)
+        return new
+
+    def switch(self, new):
+        """The rest of the change, after both sides are on the new link."""
+        phone = self.phone
+        phone.send_secure(self.bwu(sp.LAST_WRITE_TO_PRIOR_CHANNEL))
+        self.assertEqual(self.next_event().int(1), sp.LAST_WRITE_TO_PRIOR_CHANNEL)
+        phone.send_secure(self.bwu(sp.SAFE_TO_CLOSE_PRIOR_CHANNEL))
+        self.assertEqual(self.next_event().int(1), sp.SAFE_TO_CLOSE_PRIOR_CHANNEL)
+        # Old link: plaintext disconnection from the server, then it is done.
         ln = struct.unpack(">I", phone._exact(4))[0]
-        bye = Msg(phone._exact(ln)).msg(2)
-        self.assertEqual(bye.int(1), sp.DISCONNECTION)
-        bye_back = sp.offline_frame(sp.DISCONNECTION, 7, b"")
-        old.sendall(struct.pack(">I", len(bye_back)) + bye_back)
-        phone.sock = new
-        OPEN_PHONES.append(type("S", (), {"sock": old})())
+        self.assertEqual(Msg(phone._exact(ln)).msg(2).int(1), sp.DISCONNECTION)
+        old, phone.sock = phone.sock, new
+        self.addCleanup(old.close)
 
-        # Continue the share on the new link (encryption carries on).
-        if not pending_sharing:
-            phone.recv_sharing()  # the receiver's paired key encryption
+    def introduction(self, name, size):
+        phone = self.phone
         phone.send_sharing(sp.PAIRED_KEY_ENCRYPTION, 4,
                            pb((1, os.urandom(72)), (2, os.urandom(6))))
-        v1 = phone.recv_sharing()
-        self.assertEqual(v1.int(1), sp.PAIRED_KEY_RESULT)
         phone.send_sharing(sp.PAIRED_KEY_RESULT, 5, pb((1, 3)))
-        data = os.urandom(1500000)
-        phone.send_sharing(sp.INTRODUCTION, 2, pb((1, pb((1, "fast.bin"), (3, 4), (4, len(data))))))
-        v1 = phone.recv_sharing()
-        self.assertEqual(v1.msg(3).int(1), sp.ACCEPT)
-        phone.send_file(4, data)
-        self.assertTrue(ui.done.wait(10))
-        self.assertIsNone(ui.failure)
-        with open(os.path.join(self.tmp, "fast.bin"), "rb") as fh:
+        phone.send_sharing(sp.INTRODUCTION, 2, pb((1, pb((1, name), (3, 4), (4, size)))))
+
+    def check_file(self, name, data):
+        for _ in range(100):
+            if self.ui.result or self.ui.failure:
+                break
+            time.sleep(0.1)
+        self.assertIsNone(self.ui.failure)
+        self.assertIsNotNone(self.ui.result)
+        with open(os.path.join(self.tmp, name), "rb") as fh:
             self.assertEqual(fh.read(), data)
+
+    def wait_accept(self):
+        while True:
+            v1 = self.phone.recv_sharing()
+            if v1.int(1) == sp.RESPONSE:
+                self.assertEqual(v1.msg(3).int(1), sp.ACCEPT)
+                return
+
+    def test_upgrade_then_transfer(self):
+        self.switch(self.join(self.offered()))
+        data = os.urandom(1500000)
+        self.introduction("fast.bin", len(data))
+        self.wait_accept()
+        self.phone.send_file(4, data)
+        self.check_file("fast.bin", data)
+
+    def test_phone_cannot_reach_wifi(self):
+        self.offered()
+        self.phone.send_secure(self.bwu(sp.UPGRADE_FAILURE))
+        data = os.urandom(50000)
+        self.introduction("slow.bin", len(data))
+        self.wait_accept()
+        self.phone.send_file(4, data)
+        self.check_file("slow.bin", data)
+        self.assertEqual(sp.Connection.waiting, {})
+
+    def test_file_completes_while_changing_links(self):
+        addr = self.offered()
+        data = os.urandom(50000)
+        self.introduction("mid.bin", len(data))
+        self.wait_accept()
+        new = self.join(addr)
+        self.phone.send_file(4, data)
+        self.switch(new)
+        self.check_file("mid.bin", data)
+        while self.phone.recv_secure().int(1) != sp.DISCONNECTION:   # said on the new link
+            pass
+
+    def test_stranger_cannot_take_over(self):
+        addr = self.offered()
+        stranger = self.introduce(addr, endpoint_id="ZZZZ")
+        self.assertEqual(stranger.recv(1), b"")   # hung up on
+        self.switch(self.join(addr))
+
+    def test_connection_slots_are_returned(self):
+        self.switch(self.join(self.offered()))
+        self.phone.sock.close()
+        for _ in range(50):
+            if self.server._conn_slots._value == sp.MAX_CONNECTIONS:
+                return
+            time.sleep(0.1)
+        self.fail("connection slots leaked")
 
 
 class BluetoothFormatTest(unittest.TestCase):
